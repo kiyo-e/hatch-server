@@ -1,0 +1,47 @@
+{
+  "name": "hatch-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "On-demand PR preview environments on AWS Lambda MicroVMs: a single-process reverse proxy and lifecycle orchestrator backed by SQLite",
+  "license": "MIT",
+  "author": "kiyo-e",
+  "homepage": "https://github.com/kiyo-e/hatch-server#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kiyo-e/hatch-server.git"
+  },
+  "bugs": {
+    "url": "https://github.com/kiyo-e/hatch-server/issues"
+  },
+  "keywords": [
+    "aws-lambda",
+    "microvm",
+    "preview-environments",
+    "reverse-proxy",
+    "sqlite",
+    "hono",
+    "self-hosted"
+  ],
+  "type": "module",
+  "scripts": {
+    "start": "node src/main.ts",
+    "dev": "node --env-file-if-exists=.env --watch src/main.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "test:emulator": "node --test test/emulator/*.test.mjs"
+  },
+  "dependencies": {
+    "@aws-sdk/credential-providers": "^3.1178.0",
+    "@hono/node-server": "^2.1.11",
+    "aws4fetch": "^1.0.20",
+    "hono": "^4.13.20"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  },
+  "engines": {
+    "node": "^26.13.1"
+  },
+  "packageManager": "npm@12.2.3"
+}

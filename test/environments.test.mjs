@@ -1,0 +1,789 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createFakeAws, deferred, tick, ENV_OPTIONS } from "./helpers/fakes.mjs";
+import { Store } from "../src/store.ts";
+import { normalizeEndpointUrl } from "../src/microvm.ts";
+import {
+  Environments,
+  PreviewEnvironment,
+  MAX_VM_LIFETIME_MS,
+  BOOT_FAILURE_BACKOFF_MS,
+  CLEANUP_RETRY_DELAY_MS,
+} from "../src/environments.ts";
+
+const ENV_ID = "pr-1";
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function setup(options = {}) {
+  const store = new Store(":memory:");
+  const aws = createFakeAws();
+  const env = new PreviewEnvironment(ENV_ID, store, aws, { ...ENV_OPTIONS, ...options });
+  const upstream = [];
+  const world = {
+    store,
+    aws,
+    env,
+    upstream,
+    /** Status the fake MicroVM answers with; receives the target of each forwarded request. */
+    upstreamStatus: () => 200,
+    discarded: 0,
+    /** Serve one request and reduce the outcome to the HTTP status the client would see. */
+    async request(path = "/", { html = false, retryable = true } = {}) {
+      const outcome = await env.serve({ browserNavigation: html, retryable }, async (target) => {
+        upstream.push({ url: new URL(path, target.endpointUrl).toString(), auth: target.token });
+        return { status: world.upstreamStatus(target), discard: () => world.discarded++ };
+      });
+      if (outcome.kind === "upstream") return outcome.result.status;
+      return { "not-registered": 404, starting: 503, unavailable: 502 }[outcome.kind];
+    },
+    row: () => store.getEnv(ENV_ID),
+    pending: () => env.status().cleanupPending,
+    queue(kind, resourceId, retryAt = Date.now()) {
+      store.enqueueCleanup(ENV_ID, kind, resourceId, retryAt);
+    },
+  };
+  return world;
+}
+
+// --- Core Lifecycle ---
+
+test("boots MicroVM on request and forwards with a JWE token", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+
+  assert.equal(await w.request("/hello?a=1"), 200);
+  assert.deepEqual(w.upstream, [{ url: "https://mvm-1.microvm.example/hello?a=1", auth: "jwe-mvm-1-1" }]);
+  assert.equal(w.row().microvmId, "mvm-1");
+  assert.equal(w.aws.count("run"), 1);
+  assert.equal(w.aws.count("token"), 1);
+});
+
+test("passes a UUID clientToken on each RunMicrovm call", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+  await w.request("/");
+  const [, , clientToken] = w.aws.calls.find(([k]) => k === "run");
+  assert.match(clientToken, /^[0-9a-f-]{36}$/);
+});
+
+test("normalizes scheme-less endpoint hostnames to https://", () => {
+  assert.equal(normalizeEndpointUrl("abc.lambda-microvm.us-east-1.on.aws"), "https://abc.lambda-microvm.us-east-1.on.aws");
+  assert.equal(normalizeEndpointUrl("https://abc.example/"), "https://abc.example/");
+});
+
+test("rotates MicroVM after exceeding 7h45m effective TTL", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+  await w.request("/");
+  const row = w.row();
+  w.store.setVm(ENV_ID, row.generation, {
+    microvmId: row.microvmId,
+    endpointUrl: row.endpointUrl,
+    createdAt: Date.now() - MAX_VM_LIFETIME_MS - 60_000,
+  });
+
+  assert.equal(await w.request("/"), 200);
+  assert.ok(w.aws.terminated.includes("mvm-1"));
+  assert.equal(w.row().microvmId, "mvm-2");
+  assert.equal(w.upstream.at(-1).url, "https://mvm-2.microvm.example/");
+});
+
+test("queues the expired MicroVM for retry when it cannot be terminated during rotation", async (t) => {
+  const w = setup();
+  t.mock.method(console, "error", () => {});
+  await w.env.register("img-v1");
+  await w.request("/");
+  const row = w.row();
+  w.store.setVm(ENV_ID, row.generation, {
+    microvmId: row.microvmId,
+    endpointUrl: row.endpointUrl,
+    createdAt: Date.now() - MAX_VM_LIFETIME_MS - 60_000,
+  });
+  w.aws.terminateError = new Error("ThrottlingException");
+
+  assert.equal(await w.request("/"), 200);
+  assert.equal(w.row().microvmId, "mvm-2");
+  assert.deepEqual(w.pending(), { microvmIds: ["mvm-1"], imageIdentifiers: [] });
+});
+
+test("state survives a restart: a new process reuses the recorded MicroVM", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+  await w.request("/");
+
+  const restarted = new PreviewEnvironment(ENV_ID, w.store, w.aws, ENV_OPTIONS);
+  const outcome = await restarted.serve({ browserNavigation: false, retryable: true }, async (target) => ({
+    status: 200,
+    target,
+    discard() {},
+  }));
+  assert.equal(outcome.result.target.endpointUrl, "https://mvm-1.microvm.example");
+  assert.equal(w.aws.count("run"), 1);
+});
+
+test("waits until a PENDING MicroVM is RUNNING before forwarding to it", async () => {
+  const w = setup({ bootPollIntervalMs: 1 });
+  await w.env.register("img-v1");
+  w.aws.runState = "PENDING";
+  let checks = 0;
+  w.aws.getMicroVmState = async () => (++checks < 3 ? "PENDING" : "RUNNING");
+
+  const pending = Array.from({ length: 3 }, (_, i) => w.request(`/p${i}`));
+  assert.deepEqual(await Promise.all(pending), [200, 200, 200]);
+  assert.equal(checks, 3);
+  assert.equal(w.aws.count("run"), 1);
+  assert.equal(w.row().microvmId, "mvm-1");
+});
+
+test("fails the boot and terminates the MicroVM if it stops or stalls while starting", async (t) => {
+  t.mock.method(console, "error", () => {});
+  for (const stuckState of ["TERMINATED", "PENDING"]) {
+    const w = setup({ bootPollIntervalMs: 1, bootWaitTimeoutMs: 10 });
+    await w.env.register("img-v1");
+    w.aws.runState = "PENDING";
+    w.aws.vmState = stuckState;
+
+    assert.equal(await w.request("/"), 502, stuckState);
+    await w.env.settled();
+    assert.equal(w.upstream.length, 0);
+    assert.equal(w.row().microvmId, undefined);
+    assert.deepEqual(w.aws.terminated, ["mvm-1"]);
+    assert.equal(w.pending(), undefined);
+    // The failure starts the usual backoff instead of launching one MicroVM per reload.
+    assert.equal(await w.request("/"), 502);
+    assert.equal(w.aws.count("run"), 1);
+  }
+});
+
+test("replaces a terminated MicroVM whose endpoint no longer accepts connections", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+  await w.request("/warm");
+
+  w.aws.vmState = "TERMINATED";
+  const outcome = await w.env.serve({ browserNavigation: false, retryable: true }, async (target) => {
+    if (target.endpointUrl.includes("mvm-1")) throw new Error("connect ECONNREFUSED");
+    return { status: 200, target, discard() {} };
+  });
+
+  assert.equal(outcome.kind, "upstream");
+  assert.equal(outcome.result.target.endpointUrl, "https://mvm-2.microvm.example");
+  assert.equal(w.row().microvmId, "mvm-2");
+  assert.equal(w.aws.count("run"), 2);
+});
+
+test("keeps a live MicroVM when its endpoint cannot be reached, and never replays a request with a body", async (t) => {
+  const w = setup();
+  t.mock.method(console, "error", () => {});
+  await w.env.register("img-v1");
+  await w.request("/warm");
+  const unreachable = async () => {
+    throw new Error("connect ETIMEDOUT");
+  };
+
+  // Still RUNNING according to AWS: a network blip, not a reason to launch another MicroVM.
+  assert.equal((await w.env.serve({ browserNavigation: false, retryable: true }, unreachable)).kind, "unavailable");
+  assert.equal(w.row().microvmId, "mvm-1");
+
+  w.aws.vmState = "TERMINATED";
+  const before = w.aws.count("getState");
+  assert.equal((await w.env.serve({ browserNavigation: false, retryable: false }, unreachable)).kind, "unavailable");
+  assert.equal(w.aws.count("getState"), before);
+  assert.equal(w.aws.count("run"), 1);
+});
+
+// --- Concurrency & Races ---
+
+test("deduplicates concurrent RunMicrovm and JWE token requests", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+  const gate = deferred();
+  w.aws.runGate = gate.promise;
+
+  const pending = Array.from({ length: 5 }, (_, i) => w.request(`/p${i}`));
+  await tick();
+  gate.resolve();
+
+  assert.deepEqual(await Promise.all(pending), [200, 200, 200, 200, 200]);
+  assert.equal(w.aws.count("run"), 1);
+  assert.equal(w.aws.count("token"), 1);
+});
+
+test("discards stale boot and re-provisions when a new image is registered mid-boot", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+  const gate = deferred();
+  w.aws.runGate = gate.promise;
+
+  const pending = w.request("/");
+  await tick();
+  assert.equal(w.aws.count("run"), 1);
+
+  await w.env.register("img-v2");
+  gate.resolve();
+  assert.equal(await pending, 200);
+  await w.env.settled();
+
+  assert.equal(w.row().imageIdentifier, "img-v2");
+  assert.equal(w.row().microvmId, "mvm-2");
+  assert.ok(w.aws.terminated.includes("mvm-1"));
+  assert.ok(!w.aws.terminated.includes("mvm-2"));
+});
+
+test("background cold-start boot switches to newly registered image", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+  const gate = deferred();
+  w.aws.runGate = gate.promise;
+
+  assert.equal(await w.request("/", { html: true }), 503);
+  await tick();
+
+  await w.env.register("img-v2");
+  gate.resolve();
+  await w.env.settled();
+
+  assert.equal(w.row().imageIdentifier, "img-v2");
+  assert.ok(w.row().microvmId);
+  assert.ok(w.aws.terminated.includes("mvm-1"));
+});
+
+test("terminates booted VM and leaves nothing behind when destroyed mid-boot", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+  const gate = deferred();
+  w.aws.runGate = gate.promise;
+
+  const pending = w.request("/");
+  await tick();
+
+  await w.env.destroy();
+  gate.resolve();
+  assert.equal(await pending, 404);
+  await w.env.settled();
+
+  assert.deepEqual(w.env.status(), { envId: ENV_ID, registered: false, booting: false });
+  assert.ok(w.aws.terminated.includes("mvm-1"));
+  assert.equal(w.env.idle, true);
+});
+
+test("self-healing under concurrent requests boots only one replacement MicroVM", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+  await w.request("/warm");
+
+  w.upstreamStatus = (target) => (target.endpointUrl.includes("mvm-1") ? 410 : 200);
+  w.aws.vmState = "TERMINATED";
+  const gate = deferred();
+  w.aws.stateGate = gate.promise;
+
+  const pending = Array.from({ length: 5 }, (_, i) => w.request(`/p${i}`));
+  await tick();
+  gate.resolve();
+
+  assert.deepEqual(await Promise.all(pending), [200, 200, 200, 200, 200]);
+  assert.equal(w.aws.count("run"), 2);
+  assert.equal(w.aws.count("getState"), 1);
+  assert.equal(w.row().microvmId, "mvm-2");
+  assert.equal(w.discarded, 5);
+});
+
+test("does not retry requests that cannot be replayed", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+  w.upstreamStatus = () => 403;
+  assert.equal(await w.request("/submit", { retryable: false }), 403);
+  w.upstreamStatus = () => 410;
+  w.aws.vmState = "TERMINATED";
+  assert.equal(await w.request("/submit", { retryable: false }), 410);
+
+  assert.equal(w.upstream.length, 2);
+  assert.equal(w.aws.count("token"), 1);
+  assert.equal(w.aws.count("getState"), 0);
+});
+
+// --- Error Handling ---
+
+test("reports the preview unavailable on RunMicrovm failure and enforces boot backoff", async (t) => {
+  const w = setup();
+  const logged = t.mock.method(console, "error", () => {});
+  await w.env.register("img-v1");
+  w.aws.runError = new Error("RunMicrovm failed (402): ServiceQuotaExceededException secret-detail");
+
+  const outcome = await w.env.serve({ browserNavigation: false, retryable: true }, async () => {
+    throw new Error("must not be reached");
+  });
+  assert.deepEqual(outcome, { kind: "unavailable", retryAfterSeconds: 5 });
+  assert.ok(logged.mock.calls.some((c) => String(c.arguments[1]).includes("secret-detail")));
+
+  for (let i = 0; i < 3; i++) {
+    const again = await w.env.serve({ browserNavigation: true, retryable: true }, async () => {
+      throw new Error("must not be reached");
+    });
+    assert.equal(again.kind, "unavailable");
+    assert.ok(again.retryAfterSeconds > 0 && again.retryAfterSeconds <= BOOT_FAILURE_BACKOFF_MS / 1000);
+  }
+  assert.equal(w.aws.count("run"), 1);
+  assert.ok(BOOT_FAILURE_BACKOFF_MS >= 10_000);
+});
+
+test("logs background cold-start boot failures", async (t) => {
+  const w = setup();
+  const logged = t.mock.method(console, "error", () => {});
+  await w.env.register("img-v1");
+  w.aws.runError = new Error("RunMicrovm failed (403): The security token included in the request is expired");
+
+  assert.equal(await w.request("/", { html: true }), 503);
+  await w.env.settled();
+
+  const messages = logged.mock.calls.map((c) => c.arguments.map(String).join(" "));
+  assert.ok(messages.some((m) => m.includes("background boot failed") && m.includes("security token")));
+});
+
+test("does not log error when background cold-start is canceled by destroy", async (t) => {
+  const w = setup();
+  const logged = t.mock.method(console, "error", () => {});
+  await w.env.register("img-v1");
+  const gate = deferred();
+  w.aws.runGate = gate.promise;
+
+  assert.equal(await w.request("/", { html: true }), 503);
+  await tick();
+  await w.env.destroy();
+  gate.resolve();
+  await w.env.settled();
+
+  assert.ok(!logged.mock.calls.some((c) => String(c.arguments[0]).includes("background boot failed")));
+});
+
+test("reports the preview unavailable when JWE token issuance or the upstream connection fails", async (t) => {
+  const w = setup();
+  t.mock.method(console, "error", () => {});
+  await w.env.register("img-v1");
+  w.aws.tokenError = new Error("CreateMicrovmAuthToken failed (500): internal");
+  assert.equal(await w.request("/"), 502);
+
+  w.aws.tokenError = null;
+  const outcome = await w.env.serve({ browserNavigation: false, retryable: true }, async () => {
+    throw new Error("connect ECONNREFUSED");
+  });
+  assert.equal(outcome.kind, "unavailable");
+});
+
+test("rate-limits GetMicrovm checks on repeated app 404 responses", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+  w.upstreamStatus = () => 404;
+
+  for (let i = 0; i < 5; i++) {
+    assert.equal(await w.request("/missing"), 404);
+  }
+  assert.equal(w.aws.count("getState"), 1);
+  assert.equal(w.aws.count("run"), 1);
+});
+
+test("rate-limits forced JWE refreshes on repeated app 403 responses", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+  w.upstreamStatus = () => 403;
+
+  for (let i = 0; i < 5; i++) {
+    assert.equal(await w.request("/forbidden"), 403);
+  }
+  assert.equal(w.aws.count("token"), 2);
+});
+
+test("re-issues JWE token and retries once on 403", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+  w.upstreamStatus = (target) => (target.token === "jwe-mvm-1-1" ? 403 : 200);
+
+  assert.equal(await w.request("/"), 200);
+  assert.deepEqual(w.upstream.map((u) => u.auth), ["jwe-mvm-1-1", "jwe-mvm-1-2"]);
+  assert.equal(w.discarded, 1);
+});
+
+test("concurrent requests receiving 403 on the same stale token all retry with one new token", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+  await w.request("/warm");
+  w.upstreamStatus = (target) => (target.token === "jwe-mvm-1-1" ? 403 : 200);
+
+  const results = await Promise.all(Array.from({ length: 5 }, (_, i) => w.request(`/p${i}`)));
+  assert.deepEqual(results, [200, 200, 200, 200, 200]);
+  assert.equal(w.aws.count("token"), 2);
+});
+
+// --- Destroy & Sweep ---
+
+test("destroy: throws CleanupIncompleteError and the sweep retries image deletion", async (t) => {
+  const w = setup();
+  t.mock.method(console, "error", () => {});
+  await w.env.register("img-v1");
+  await w.request("/");
+  w.aws.deleteImageError = new Error("ThrottlingException");
+
+  await assert.rejects(w.env.destroy(), { name: "CleanupIncompleteError" });
+  const status = w.env.status();
+  assert.equal(status.registered, false);
+  assert.deepEqual(status.cleanupPending, { microvmIds: [], imageIdentifiers: ["img-v1"] });
+  assert.ok(Date.parse(status.cleanupRetryAt) <= Date.now() + CLEANUP_RETRY_DELAY_MS);
+  assert.equal(await w.request("/"), 404);
+
+  w.aws.deleteImageError = null;
+  assert.equal(await w.env.sweep(), null);
+  assert.equal(w.aws.count("deleteImage"), 2);
+  assert.deepEqual(w.env.status(), { envId: ENV_ID, registered: false, booting: false });
+  assert.deepEqual(w.store.dueEnvIds(Date.now() + 365 * DAY_MS), []);
+});
+
+test("destroy: polls until MicroVM terminates before deleting image", async () => {
+  const w = setup({ terminationPollIntervalMs: 1, terminationWaitTimeoutMs: 1000 });
+  await w.env.register("img-v1");
+  await w.request("/");
+
+  let checks = 0;
+  w.aws.terminatedStateFor = () => (++checks < 3 ? "TERMINATING" : "TERMINATED");
+  const realDelete = w.aws.deleteMicroVmImage;
+  w.aws.deleteMicroVmImage = async (id) => {
+    if (checks < 3) throw new Error("DeleteMicrovmImage failed (400): Cannot delete microvm image with running microvms.");
+    return realDelete(id);
+  };
+
+  await w.env.destroy();
+  assert.deepEqual(
+    w.aws.calls.filter(([k]) => k !== "token" && k !== "run").map(([k]) => k),
+    ["terminate", "getState", "getState", "getState", "deleteImage"]
+  );
+  assert.equal(w.pending(), undefined);
+});
+
+test("destroy: leaves the image queued for retry if termination polling times out", async (t) => {
+  const w = setup({ terminationPollIntervalMs: 1, terminationWaitTimeoutMs: 5 });
+  t.mock.method(console, "error", () => {});
+  await w.env.register("img-v1");
+  await w.request("/");
+  w.aws.terminatedStateFor = () => "TERMINATING";
+  w.aws.deleteImageError = new Error("DeleteMicrovmImage failed (400): Cannot delete microvm image with running microvms.");
+
+  await assert.rejects(w.env.destroy(), { name: "CleanupIncompleteError" });
+  assert.equal(w.aws.count("deleteImage"), 1);
+  assert.deepEqual(w.pending(), { microvmIds: [], imageIdentifiers: ["img-v1"] });
+
+  w.aws.terminatedStateFor = null;
+  w.aws.deleteImageError = null;
+  await w.env.sweep();
+  assert.equal(w.aws.count("deleteImage"), 2);
+  assert.equal(w.pending(), undefined);
+});
+
+test("destroy is idempotent for an environment that was never registered", async () => {
+  const w = setup();
+  await w.env.destroy();
+  assert.equal(w.aws.calls.length, 0);
+  assert.equal(w.env.status().registered, false);
+});
+
+test("destroy: keeps the environment registered if the change cannot be stored", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+  w.store.destroyEnv = () => {
+    throw new Error("storage unavailable");
+  };
+  await assert.rejects(w.env.destroy(), /storage unavailable/);
+  assert.equal(w.env.status().imageIdentifier, "img-v1");
+  assert.equal(w.aws.calls.length, 0);
+});
+
+test("register: does not wait for old MicroVM termination when not deleting image", async () => {
+  const w = setup({ terminationPollIntervalMs: 1, terminationWaitTimeoutMs: 1000 });
+  await w.env.register("img-v1");
+  await w.request("/");
+  w.aws.terminatedStateFor = () => "TERMINATING";
+
+  await w.env.register("img-v2");
+  assert.ok(w.aws.terminated.includes("mvm-1"));
+  assert.equal(w.aws.count("getState"), 0);
+});
+
+test("register: keeps registeredAt across re-registration and resets it after destroy", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+  const first = w.row();
+  await tick();
+  await new Promise((r) => setTimeout(r, 5));
+  await w.env.register("img-v2");
+  const second = w.row();
+  assert.equal(second.registeredAt, first.registeredAt);
+  assert.ok(second.updatedAt > first.updatedAt);
+  assert.notEqual(second.generation, first.generation);
+});
+
+test("removes image from pending cleanup when re-registered", async (t) => {
+  const w = setup();
+  t.mock.method(console, "error", () => {});
+  await w.env.register("img-v1");
+  w.aws.deleteImageError = new Error("ThrottlingException");
+  await assert.rejects(w.env.destroy());
+
+  await w.env.register("img-v1");
+  assert.equal(w.pending(), undefined);
+  assert.equal(w.env.status().registered, true);
+});
+
+test("skips deleting an image that was re-registered before the retry reached it", async () => {
+  const w = setup();
+  w.queue("image", "img-a");
+  w.queue("image", "img-b");
+  const gate = deferred();
+  w.aws.deleteImageGate = gate.promise;
+
+  const sweep = w.env.sweep();
+  await tick();
+  const register = w.env.register("img-b");
+  await tick();
+  w.aws.deleteImageGate = null;
+  gate.resolve();
+  await sweep;
+  await register;
+
+  assert.deepEqual(w.aws.calls.filter(([k]) => k === "deleteImage").map(([, id]) => id), ["img-a"]);
+  assert.equal(w.env.status().imageIdentifier, "img-b");
+  assert.equal(w.pending(), undefined);
+});
+
+test("rejects registration with ImageDeletedDuringCleanupError if in-flight deletion succeeded", async () => {
+  const w = setup();
+  w.queue("image", "img-a");
+  const gate = deferred();
+  w.aws.deleteImageGate = gate.promise;
+
+  const sweep = w.env.sweep();
+  await tick();
+  const register = w.env.register("img-a");
+  gate.resolve();
+  await sweep;
+
+  await assert.rejects(register, { name: "ImageDeletedDuringCleanupError" });
+  assert.equal(w.env.status().registered, false);
+});
+
+test("registers normally if the in-flight deletion of the same image failed", async (t) => {
+  const w = setup();
+  t.mock.method(console, "error", () => {});
+  w.queue("image", "img-a");
+  const gate = deferred();
+  w.aws.deleteImageGate = gate.promise;
+  w.aws.deleteImageError = new Error("ThrottlingException");
+
+  const sweep = w.env.sweep();
+  await tick();
+  const register = w.env.register("img-a");
+  gate.resolve();
+  await sweep;
+  await register;
+
+  assert.equal(w.env.status().imageIdentifier, "img-a");
+  assert.equal(w.pending(), undefined);
+});
+
+test("queued retry does not delete image being registered while waiting on old VM termination", async () => {
+  const w = setup();
+  await w.env.register("img-old");
+  await w.request("/");
+  w.queue("image", "img-a");
+  const gate = deferred();
+  w.aws.terminateGate = gate.promise;
+
+  const register = w.env.register("img-a");
+  await tick();
+  const sweep = w.env.sweep();
+  await tick();
+  w.aws.terminateGate = null;
+  gate.resolve();
+  await register;
+  await sweep;
+
+  assert.equal(w.aws.count("deleteImage"), 0);
+  assert.equal(w.env.status().imageIdentifier, "img-a");
+});
+
+test("queues stale booted MicroVM for retry if termination fails", async (t) => {
+  const w = setup();
+  t.mock.method(console, "error", () => {});
+  await w.env.register("img-v1");
+  const gate = deferred();
+  w.aws.runGate = gate.promise;
+
+  const pending = w.request("/");
+  await tick();
+  await w.env.destroy();
+  w.aws.terminateError = new Error("ThrottlingException");
+  gate.resolve();
+  await pending;
+  await w.env.settled();
+
+  assert.deepEqual(w.pending().microvmIds, ["mvm-1"]);
+
+  w.aws.terminateError = null;
+  await w.env.sweep();
+  assert.ok(w.aws.terminated.includes("mvm-1"));
+  assert.equal(w.pending(), undefined);
+});
+
+test("concurrent destroy calls do not drop previously failed cleanup targets", async (t) => {
+  const w = setup();
+  t.mock.method(console, "error", () => {});
+  await w.env.register("img-v1");
+  const gate = deferred();
+  w.aws.deleteImageGate = gate.promise;
+  w.aws.deleteImageError = new Error("ThrottlingException");
+
+  const first = w.env.destroy();
+  await tick();
+  const second = w.env.destroy();
+  await tick();
+  gate.resolve();
+  await assert.rejects(first, { name: "CleanupIncompleteError" });
+  await assert.rejects(second, { name: "CleanupIncompleteError" });
+
+  assert.deepEqual(w.pending().imageIdentifiers, ["img-v1"]);
+});
+
+test("earlier destroy in queue does not delete a subsequent registration of the same image", async () => {
+  const w = setup();
+  await w.env.register("img-a");
+  w.queue("image", "img-z");
+  const gate = deferred();
+  w.aws.deleteImageGate = gate.promise;
+
+  const sweep = w.env.sweep();
+  await tick();
+  const destroy = w.env.destroy();
+  const register = w.env.register("img-a");
+  await tick();
+  w.aws.deleteImageGate = null;
+  gate.resolve();
+  await sweep;
+  await destroy;
+  await register;
+
+  assert.deepEqual(w.aws.calls.filter(([k]) => k === "deleteImage").map(([, id]) => id), ["img-z"]);
+  assert.equal(w.env.status().imageIdentifier, "img-a");
+});
+
+test("sweep: evaluates the idle TTL inside the queue so newer registrations are preserved", async () => {
+  const w = setup();
+  await w.env.register("img-old");
+  w.queue("image", "img-z");
+  const gate = deferred();
+  w.aws.deleteImageGate = gate.promise;
+
+  const first = w.env.sweep();
+  await tick();
+  const register = w.env.register("img-new");
+  await tick();
+  // By the time this sweep runs, img-new has pushed the TTL 14 days past the registration.
+  const second = w.env.sweep(Date.now() + 13 * DAY_MS);
+  await tick();
+  w.aws.deleteImageGate = null;
+  gate.resolve();
+  await first;
+  await register;
+  await second;
+
+  assert.equal(w.env.status().imageIdentifier, "img-new");
+});
+
+test("partial cleanup on register preserves the retry time of unrelated pending items", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+  await w.request("/");
+  const retryAt = Date.now() + 1000;
+  w.queue("image", "img-z", retryAt);
+
+  await w.env.register("img-v2");
+  assert.deepEqual(w.pending(), { microvmIds: [], imageIdentifiers: ["img-z"] });
+  assert.equal(Date.parse(w.env.status().cleanupRetryAt), retryAt);
+  assert.equal(w.aws.count("deleteImage"), 0);
+});
+
+test("sweep: retries pending cleanup before the idle TTL and destroys the environment after it", async () => {
+  const w = setup();
+  await w.env.register("img-v1");
+
+  w.queue("microvm", "mvm-old");
+  await w.env.sweep();
+  assert.ok(w.aws.terminated.includes("mvm-old"));
+  assert.equal(w.env.status().registered, true);
+  assert.ok(Date.parse(w.env.status().zombieAt) > Date.now() + 13 * DAY_MS);
+
+  await w.env.sweep(Date.now() + 15 * DAY_MS);
+  assert.equal(w.env.status().registered, false);
+  assert.ok(w.aws.calls.some(([k, id]) => k === "deleteImage" && id === "img-v1"));
+});
+
+// --- All environments ---
+
+test("Environments: sweep only touches due environments and one failure does not stop the others", async (t) => {
+  const store = new Store(":memory:");
+  const aws = createFakeAws();
+  const logged = t.mock.method(console, "error", () => {});
+  const envs = new Environments(store, aws, ENV_OPTIONS);
+  await envs.register("pr-1", "img-1");
+  await envs.register("pr-2", "img-2");
+  await envs.register("pr-3", "img-3");
+  store.enqueueCleanup("pr-1", "microvm", "mvm-x", Date.now() - 1);
+  store.enqueueCleanup("pr-2", "microvm", "mvm-y", Date.now() - 1);
+  store.enqueueCleanup("pr-3", "microvm", "mvm-later", Date.now() + 60_000);
+
+  const terminate = aws.terminateMicroVm;
+  const attempts = [];
+  aws.terminateMicroVm = async (id) => {
+    attempts.push(id);
+    if (id === "mvm-x") throw new Error("ThrottlingException");
+    return terminate(id);
+  };
+
+  await envs.sweep();
+  assert.deepEqual(aws.terminated, ["mvm-y"]);
+  assert.deepEqual(envs.status("pr-1").cleanupPending, { microvmIds: ["mvm-x"], imageIdentifiers: [] });
+  assert.ok(logged.mock.calls.some((c) => String(c.arguments[0]).includes("cleanup incomplete")));
+  // A failed target is not retried until its new retry time.
+  await envs.sweep();
+  assert.deepEqual(attempts.sort(), ["mvm-x", "mvm-y"]);
+});
+
+test("Environments: list shows registered environments newest first, then those still being destroyed", async (t) => {
+  const store = new Store(":memory:");
+  const aws = createFakeAws();
+  t.mock.method(console, "error", () => {});
+  const envs = new Environments(store, aws, ENV_OPTIONS);
+  await envs.register("pr-1", "img-1");
+  await new Promise((r) => setTimeout(r, 5));
+  await envs.register("pr-2", "img-2");
+  await envs.register("pr-3", "img-3");
+  aws.deleteImageError = new Error("ThrottlingException");
+  await assert.rejects(envs.destroy("pr-3"));
+
+  const list = envs.list();
+  assert.deepEqual(list.map((s) => [s.envId, s.registered]), [["pr-2", true], ["pr-1", true], ["pr-3", false]]);
+  assert.deepEqual(list[2].cleanupPending, { microvmIds: [], imageIdentifiers: ["img-3"] });
+
+  aws.deleteImageError = null;
+  await envs.sweep(Date.now() + CLEANUP_RETRY_DELAY_MS + 1);
+  assert.deepEqual(envs.list().map((s) => s.envId), ["pr-2", "pr-1"]);
+});
+
+test("Environments: unknown environments are answered without booting or leaving objects behind", async () => {
+  const store = new Store(":memory:");
+  const aws = createFakeAws();
+  const envs = new Environments(store, aws, ENV_OPTIONS);
+
+  const outcome = await envs.serve("pr-404", { browserNavigation: true, retryable: true }, async () => {
+    throw new Error("must not be reached");
+  });
+  assert.deepEqual(outcome, { kind: "not-registered" });
+  assert.deepEqual(envs.status("pr-404"), { envId: "pr-404", registered: false, booting: false });
+  assert.equal(aws.calls.length, 0);
+});

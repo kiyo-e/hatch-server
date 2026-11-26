@@ -1,0 +1,302 @@
+# hatch-server
+
+[![CI](https://github.com/kiyo-e/hatch-server/actions/workflows/ci.yml/badge.svg)](https://github.com/kiyo-e/hatch-server/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+English | [日本語](README.ja.md)
+
+On-demand PR preview environments on **AWS Lambda MicroVMs**, served by **one small server process** with its state in **a single SQLite file**.
+
+`hatch` turns a MicroVM image ARN into a live preview URL (`https://pr-123.preview.example.com`)—handling cold-start provisioning, 8-hour lifetime rotation, JWE proxy authentication, HTTP/WebSocket proxying, and automatic cleanup. It is a plain Node.js program built on [Hono](https://hono.dev/), in one container: run it on an EC2 instance, Lightsail, or any other machine with a local disk that can reach the AWS API.
+
+This is the self-hosted sibling of [hatch](https://github.com/kiyo-e/hatch), which runs the same idea on Cloudflare Workers and Durable Objects. The register, destroy and list endpoints that CI calls have the same shape, so the example workflows work with either.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  CI["CI (GitHub Actions)"] -->|"POST /register\nDELETE /destroy"| Edge
+  Browser["Reviewer Browser"] -->|"https://pr-123.preview.example.com"| Edge
+  Admin["Operator Browser"] -->|"https://api.preview.example.com/admin"| Edge
+
+  Edge["TLS + Cloudflare Access\n(e.g. Cloudflare Tunnel)"] -->|"HTTP"| Hatch
+
+  subgraph Host["One container"]
+    Hatch["hatch\n(Node.js)"] --- DB[("SQLite\nhatch.db")]
+  end
+
+  Hatch -->|"RunMicrovm / AuthToken\nTerminate / DeleteImage"| AWS["AWS Lambda MicroVMs"]
+  Hatch -->|"HTTP / WebSocket\n+ X-aws-proxy-auth"| AWS
+```
+
+`hatch` itself only speaks plain HTTP. TLS, the wildcard hostname and user authentication are handled by whatever sits in front of it; the reference setup uses a Cloudflare Tunnel with Cloudflare Access (Zero Trust), which needs no inbound ports.
+
+## Features
+
+- **One Process, One File**: No queue, no external database, no platform-specific runtime. All state lives in one SQLite database, every change to an environment is a single transaction, and a restart picks up exactly where the previous process left off.
+- **Boot on Demand, Exactly Once**: The first request to `pr-123.preview.example.com` boots its MicroVM. Concurrent requests share that one boot, nothing is relayed before AWS reports the MicroVM `RUNNING`, and a boot that finishes after the environment was re-registered or destroyed is discarded and terminated.
+- **Transparent 8-Hour Rotation**: AWS Lambda MicroVMs have an 8-hour (28,800s) maximum lifetime. `hatch` enforces a **7h 45m** effective TTL and transparently provisions a replacement MicroVM while terminating the old one.
+- **Self-Healing Proxy**: If a MicroVM terminates unexpectedly (its endpoint answers `404` / `410` / `502` or stops accepting connections, and AWS reports it `TERMINATED` / `NOT_FOUND`) or a proxy JWE token expires (`403`), `hatch` verifies state, re-issues tokens or re-provisions, and retries the request.
+- **HTTP & WebSocket Support**: Injects `X-aws-proxy-auth`, `X-aws-proxy-port`, `X-Forwarded-Host`, and `X-Forwarded-Proto`. HTTP is reverse-proxied with Hono's proxy helper (streamed in both directions), and `Upgrade: websocket` (e.g. ActionCable) connections are relayed as they are.
+- **Cold-Start Loading Page**: When `COLD_START_LOADING_PAGE=true`, browser navigations (`Accept: text/html`) arriving during cold start receive a lightweight auto-reloading `503` page (`Retry-After: 3`) while the MicroVM boots in the background.
+- **Automatic Cleanup**: Environments are destroyed `ZOMBIE_TTL_DAYS` (default: `14`) after their last registration, even if a PR close webhook is missed. Terminations and image deletions that fail are recorded and retried every 10 minutes, including after a restart.
+- **Cloudflare Access Built In**: `hatch` verifies the Access JWT on every request (previews, WebSockets and the Admin UI), so a request that bypasses Cloudflare is rejected as well.
+- **Built-in Admin UI**: Inspect registered environments, MicroVM status, and pending cleanups, or destroy environments manually at `https://<API_HOSTNAME>/admin`.
+- **Roles, Not Keys**: AWS credentials come from the standard provider chain, so an instance or task role works without storing long-lived access keys.
+
+## Quick Start (Local)
+
+`hatch` runs its TypeScript sources directly on Node.js (the version is specified in [`.nvmrc`](.nvmrc)); there is no build step:
+
+```bash
+npm ci
+cp .env.example .env
+npm run dev
+```
+
+- **Admin UI**: `http://api.localhost:8787/admin` (Access verification is bypassed on `localhost` until it is configured)
+- **Management API**: `http://api.localhost:8787/api/envs` and `/api/envs/:envId/*`
+- **Preview URL**: `http://<envId>.localhost:8787`
+
+Image registration, status inspection, and the Admin UI work without AWS credentials. Booting a MicroVM uses whatever credentials the AWS CLI would use on your machine (`aws sso login`, `AWS_PROFILE`, environment variables, ...).
+
+Run type checks and tests:
+
+```bash
+npm run typecheck
+npm test
+```
+
+### Testing against AWS Emulator
+
+`npm test` uses a fake MicroVM backend. To exercise the real AWS client, credential chain and proxy path without an AWS account, a second suite runs the server against [AWS Emulator](https://github.com/aws/aws-emulator), which implements the Lambda MicroVMs API, runs a small guest program as the MicroVM, and enforces `X-aws-proxy-auth` on its endpoint:
+
+```bash
+test/emulator/run-in-docker.sh                          # macOS or Linux, needs Docker
+test/emulator/with-emulator.sh npm run test:emulator    # Linux with aws-emulator installed
+```
+
+The suite covers boot on first request, relaying to the guest, re-issuing a token the MicroVM no longer accepts, resuming a suspended MicroVM (with and without an expired token), the cold-start page, replacing a MicroVM terminated behind `hatch`'s back, re-registration, and destroy including an image deletion AWS refuses at first. WebSockets are not covered (the emulator's guest has no WebSocket support). The CI workflow has a job for this suite.
+
+To point a running `hatch` at the emulator yourself, set `AWS_ENDPOINT_URL` (see Configuration) together with the emulator's credential files and `NODE_EXTRA_CA_CERTS`, as [`test/emulator/with-emulator.sh`](test/emulator/with-emulator.sh) does.
+
+## Deployment
+
+`hatch` needs three things from where it runs:
+
+- **Exactly one instance.** Boots are deduplicated inside the process, so do not run several replicas against the same database.
+- **A persistent local disk** for the SQLite file (`DATABASE_PATH`, `/data/hatch.db` in the container image). Use a volume on the machine's own disk (e.g. EBS), not a network file system such as EFS or NFS: SQLite's locking is not reliable there.
+- **A TLS-terminating proxy in front** that forwards `API_HOSTNAME` and `*.PREVIEW_BASE_DOMAIN` to it over HTTP.
+
+The steps below use an AWS instance with a Cloudflare Tunnel, as in [`examples/deploy/`](examples/deploy/).
+
+### 1. AWS IAM Permissions
+
+Create an IAM role with [`examples/aws/hatch-role-policy.json`](examples/aws/hatch-role-policy.json) and attach it to the instance that runs `hatch`:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "lambda:RunMicrovm",
+        "lambda:GetMicrovm",
+        "lambda:TerminateMicrovm",
+        "lambda:CreateMicrovmAuthToken",
+        "lambda:DeleteMicrovmImage"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+On a machine that cannot assume a role, set `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` for an IAM user with the same policy instead.
+
+### 2. Cloudflare Tunnel and Access
+
+1. In Cloudflare Zero Trust, create a tunnel and add two public hostnames that point to `http://hatch:8787`: `api.preview.example.com` and `*.preview.example.com`. Add a proxied wildcard `CNAME` record for `*.preview.example.com` to `<tunnel-id>.cfargotunnel.com`.
+2. Create an Access application for `api.preview.example.com/admin` and note its AUD tag (`CF_ACCESS_ADMIN_AUD`).
+3. Optionally create an Access application for `*.preview.example.com` and note its AUD tag (`CF_ACCESS_AUD`).
+
+> [!NOTE]
+> Make sure `/api/*` on `<API_HOSTNAME>` is **not** covered by an Access policy so CI can authenticate with `X-CI-Secret`.
+
+### 3. Run
+
+```bash
+cd examples/deploy
+cp .env.example .env   # tunnel token, hostnames, CI secret, Access settings
+docker compose up -d
+```
+
+[`compose.yml`](examples/deploy/compose.yml) runs `hatch` and `cloudflared` side by side; `hatch` is not published on the host, so the tunnel is the only way in. To deploy a new version, rebuild and `docker compose up -d` again: state is in the `hatch-data` volume, and running MicroVMs are picked up by the new process.
+
+### State and Recovery
+
+Everything `hatch` knows is in the SQLite file, so backing up the volume (or copying the file) is the whole backup story. If the file is lost, nothing needs to be repaired by hand: previews come back the next time CI registers them, MicroVMs that were running suspend when idle and expire within 8 hours, and the daily sweep workflow below removes leftover images.
+
+## Configuration
+
+All settings are environment variables (`.env` locally, the container environment in production).
+
+| Variable | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `API_HOSTNAME` | Yes | — | Hostname for `/api/*` and `/admin` |
+| `PREVIEW_BASE_DOMAIN` | Yes | — | Base domain for previews (`<envId>.<PREVIEW_BASE_DOMAIN>`) |
+| `CI_WEBHOOK_SECRET` | Yes | — | Shared secret checked against the `X-CI-Secret` header |
+| `AWS_REGION` | Yes | — | AWS region where Lambda MicroVMs run |
+| `APP_TARGET_PORT` | No | `8080` | Listening port inside the MicroVM |
+| `PORT` / `HOST` | No | `8787` / `0.0.0.0` | Address `hatch` listens on |
+| `DATABASE_PATH` | No | `./data/hatch.db` | SQLite database file |
+| `COLD_START_LOADING_PAGE` | No | `true` | Return auto-reloading HTML (`503`) to browsers while booting |
+| `ZOMBIE_TTL_DAYS` | No | `14` | Days after the last registration before an environment is destroyed automatically |
+| `SWEEP_INTERVAL_SECONDS` | No | `60` | How often expired environments and due cleanup retries are processed |
+| `AWS_ENDPOINT_URL` | No | — | Send AWS API calls to this URL instead of AWS, e.g. a local AWS Emulator (`AWS_ENDPOINT_URL_LAMBDA` takes precedence). Never set this in production |
+| `AWS_MICROVM_EXECUTION_ROLE_ARN` | No | — | IAM execution role ARN passed to `RunMicrovm` |
+| `AWS_EGRESS_NETWORK_CONNECTORS` | No | — | Comma-separated Egress Network Connector ARNs |
+| `CF_ACCESS_TEAM_DOMAIN` | For Access | — | Cloudflare Access team domain (e.g. `your-team.cloudflareaccess.com`) |
+| `CF_ACCESS_ADMIN_AUD` | For `/admin` | — | Access Application AUD protecting `<API_HOSTNAME>/admin` (fails closed with `503` if unset) |
+| `CF_ACCESS_AUD` | No | — | Access Application AUD protecting preview subdomains (requires `CF_ACCESS_TEAM_DOMAIN`; previews are open when unset) |
+
+AWS credentials are resolved by the standard AWS provider chain (instance or task role, `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`, shared config and SSO).
+
+## Management API
+
+All `/api/envs` endpoints require the `X-CI-Secret` header. `:envId` must be a valid DNS label (lowercase alphanumeric and hyphens, 1–63 characters).
+
+### List Environments
+
+```bash
+curl "https://api.preview.example.com/api/envs" \
+  -H "X-CI-Secret: $CI_WEBHOOK_SECRET"
+```
+
+Returns registered environments with their status as recorded by hatch (no AWS calls), most recently updated first. Destroyed and destroying environments are excluded.
+
+```json
+{
+  "envs": [
+    {
+      "envId": "pr-123",
+      "state": "running",
+      "url": "https://pr-123.preview.example.com/",
+      "imageIdentifier": "arn:aws:lambda:ap-northeast-1:123456789012:microvm-image:pr-123",
+      "imageVersion": "3",
+      "microvmId": "...",
+      "registeredAt": "2026-11-20T01:23:45.000Z",
+      "updatedAt": "2026-11-24T05:00:00.000Z",
+      "createdAt": "2026-11-24T05:01:10.000Z",
+      "expiresAt": "2026-11-24T12:46:10.000Z",
+      "zombieAt": "2026-12-08T05:00:00.000Z"
+    }
+  ]
+}
+```
+
+`state` is one of `running` (a MicroVM is recorded and within its lifetime; if AWS terminated it early, the next preview request replaces it), `booting` or `idle` (registered, no MicroVM yet). `zombieAt` is when the environment is destroyed automatically unless it is registered again. `cleanupPending` appears when AWS resources are queued for retry.
+
+### Register an Image
+
+```bash
+curl -X POST "https://api.preview.example.com/api/envs/pr-123/register" \
+  -H "Content-Type: application/json" \
+  -H "X-CI-Secret: $CI_WEBHOOK_SECRET" \
+  -d '{"imageIdentifier":"arn:aws:lambda:ap-northeast-1:123456789012:microvm-image:pr-123"}'
+```
+
+`imageId` (alias for `imageIdentifier`) and `imageVersion` (optional) are also accepted. Registering again is safe: the previous MicroVM is terminated and the next request boots the new image.
+
+### Check Status
+
+```bash
+curl "https://api.preview.example.com/api/envs/pr-123/status" \
+  -H "X-CI-Secret: $CI_WEBHOOK_SECRET"
+```
+
+### Destroy an Environment
+
+```bash
+curl -X DELETE "https://api.preview.example.com/api/envs/pr-123/destroy" \
+  -H "X-CI-Secret: $CI_WEBHOOK_SECRET"
+```
+
+Terminates the running MicroVM, deletes the image, and removes the environment. Returns `502` with the leftovers in `cleanupPending` if any AWS cleanup call fails; they are retried automatically every 10 minutes. Destroying an unknown environment succeeds.
+
+## CI Integration (GitHub Actions)
+
+Example workflows for your application repository are provided in [`examples/github-actions/`](examples/github-actions/). They assume an external database (PostgreSQL) where each PR gets its own isolated database.
+
+| Workflow | Trigger | Purpose |
+| :--- | :--- | :--- |
+| [`preview-deploy.yml`](examples/github-actions/preview-deploy.yml) | PR open / update | Push app image to ECR → create & seed PR DB → build/update MicroVM image → register with `hatch` → prune old versions → comment preview URL on PR |
+| [`preview-cleanup.yml`](examples/github-actions/preview-cleanup.yml) | PR close | Destroy environment via `hatch` → drop PR DB → delete ECR tag & S3 build artifacts |
+| [`preview-sweep.yml`](examples/github-actions/preview-sweep.yml) | Daily / manual | Clean up leftover DBs and MicroVM images for closed PRs |
+
+### Image Strategy
+
+- **Container images (ECR)**: Pushed with tag `pr-<number>-<branch>` (invalid characters replaced with `-`), overwriting the same tag on subsequent pushes. Untagged images are expired by the ECR lifecycle policy ([`examples/aws/ecr-lifecycle-policy.json`](examples/aws/ecr-lifecycle-policy.json)). Use a dedicated ECR repository for previews.
+- **MicroVM images**: One image per PR (`preview-pr-<number>`), adding a new version via `update-microvm-image` on each push. This keeps image count proportional to open PRs (limit: 100/region) while keeping only the latest 2 versions (limit: 50/image; the previous version is retained briefly in case a terminating MicroVM still references it).
+- Re-registering the same ARN in `hatch` terminates the old MicroVM so the next request boots the newest version.
+- MicroVMs run on `arm64`, so container images are built for `arm64`. The MicroVM Dockerfile pins the app image by digest (`FROM`) and adds a small metadata file via `COPY` (adding a layer avoids `An unknown error occurred.` on OCI-format images pushed by `docker buildx`).
+
+### Database Setup & Cleanup
+
+- `PREVIEW_DB_SETUP_COMMAND` (default: `bin/rails db:prepare`) runs against the built container image and must be idempotent. The GitHub runner must be able to reach the database (use a self-hosted runner or an ECS one-off task if the DB is in a private VPC).
+- To let MicroVMs reach a VPC database, create an egress Network Connector and set `PREVIEW_EGRESS_CONNECTOR` (at image build time) and `AWS_EGRESS_NETWORK_CONNECTORS` in `hatch` (at runtime).
+- `preview-sweep.yml` runs daily to clean up databases and MicroVM images that remain if `preview-cleanup.yml` fails or an environment is destroyed via `ZOMBIE_TTL_DAYS` / the Admin UI.
+
+### Setup
+
+1. Copy the 3 workflows into `.github/workflows/` and `examples/github-actions/scripts/*.sh` into `.github/hatch/` in your application repository.
+2. Provision the required AWS resources using the example policies in [`examples/aws/`](examples/aws/):
+   - Dedicated ECR repository (`ecr-lifecycle-policy.json`)
+   - S3 bucket for build artifacts (`s3-lifecycle-configuration.json`, expires artifacts after 7 days)
+   - MicroVM build IAM role (`build-role-policy.json`, `build-role-trust-policy.json`)
+   - GitHub OIDC provider (`token.actions.githubusercontent.com`) and CI IAM role (`ci-role-policy.json`, `ci-role-trust-policy.json` — scope `sub` to your repo for `pull_request` and `ref:refs/heads/main` for daily sweep)
+3. Configure repository variables (`vars`) and secrets:
+
+| Name | Type | Example |
+| :--- | :--- | :--- |
+| `AWS_REGION` | vars | `ap-northeast-1` |
+| `PREVIEW_CI_ROLE_ARN` | vars | `arn:aws:iam::123456789012:role/app-preview-ci` |
+| `PREVIEW_ECR_REPOSITORY` | vars | `app-preview` |
+| `PREVIEW_ARTIFACT_BUCKET` | vars | `app-preview-artifacts` |
+| `PREVIEW_BUILD_ROLE_ARN` | vars | `arn:aws:iam::123456789012:role/app-preview-microvm-build` |
+| `HATCH_API_BASE_URL` | vars | `https://api.preview.example.com` |
+| `PREVIEW_BASE_DOMAIN` | vars | `preview.example.com` |
+| `PREVIEW_DB_SETUP_COMMAND` | vars (optional) | `bin/rails db:prepare` |
+| `PREVIEW_EGRESS_CONNECTOR` | vars (optional) | ARN of your egress Network Connector |
+| `CI_WEBHOOK_SECRET` | secrets | Same value as `CI_WEBHOOK_SECRET` in `hatch` |
+| `PREVIEW_DATABASE_URL_BASE` | secrets | `postgres://user:pass@db.example.internal:5432` (without DB name) |
+
+> [!NOTE]
+> `DATABASE_URL` is passed as a MicroVM image environment variable and is visible to IAM principals with permission to describe the image. Use a dedicated DB user scoped strictly to preview databases.
+
+## Reverse Proxy & Framework Notes
+
+When proxying requests, `hatch` sets `X-Forwarded-Host: <envId>.<PREVIEW_BASE_DOMAIN>` and `X-Forwarded-Proto: https`, while the `Host` header seen by the app is the MicroVM endpoint (`*.lambda-microvm.<region>.on.aws`).
+
+### Rails
+
+Configure `config/environments/production.rb` (or `staging.rb`) so Host Authorization and ActionCable accept both headers:
+
+```ruby
+# Rails wraps patterns in \A...(:port)?\z automatically; omit \A / \z here.
+config.hosts << /[a-z0-9-]+\.preview\.example\.com/
+config.hosts << /[a-z0-9-]+\.lambda-microvm\.[a-z0-9-]+\.on\.aws/
+
+config.action_cable.allowed_request_origins = [%r{\Ahttps://[a-z0-9-]+\.preview\.example\.com\z}]
+```
+
+`hatch` keeps the request path, query string, headers and body, streams responses as they are produced, and returns redirects to the browser instead of following them. Two details follow from proxying with the Fetch API: dot segments in a path are resolved before forwarding (`/a/../b` reaches the app as `/b`), and a compressed response from the app is decoded by `hatch` and sent on uncompressed, leaving compression towards the browser to the proxy in front (Cloudflare).
+
+## Contributing
+
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and PR guidelines.
+
+## License
+
+[MIT](LICENSE)

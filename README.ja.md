@@ -1,0 +1,309 @@
+# hatch-server
+
+[![CI](https://github.com/kiyo-e/hatch-server/actions/workflows/ci.yml/badge.svg)](https://github.com/kiyo-e/hatch-server/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+[English](README.md) | 日本語
+
+**AWS Lambda MicroVMs** 上のオンデマンド PR プレビュー環境を、**小さなサーバー 1 プロセス**と **SQLite ファイル 1 つ**で動かすプロキシ兼ライフサイクル管理基盤です。
+
+MicroVM イメージの ARN を登録するだけで、プレビュー URL（`https://pr-123.preview.example.com`）が使えるようになります。コールドスタート時の起動、8 時間の寿命に合わせた作り直し、JWE プロキシ認証、HTTP / WebSocket の中継、不要になった環境の片付けまでを `hatch` が引き受けます。中身は [Hono](https://hono.dev/) で書いた普通の Node.js プログラムで、コンテナ 1 つで動きます。EC2 や Lightsail など、ローカルディスクがあって AWS の API に届くマシンならどこでも動かせます。
+
+同じ仕組みを Cloudflare Workers と Durable Objects で動かす [hatch](https://github.com/kiyo-e/hatch) の、セルフホスト版です。CI から呼ぶ登録・破棄・一覧の API は同じ形なので、ワークフローの例はどちらでもそのまま使えます。
+
+## アーキテクチャ
+
+```mermaid
+flowchart LR
+  CI["CI (GitHub Actions)"] -->|"POST /register\nDELETE /destroy"| Edge
+  Browser["レビュアーのブラウザ"] -->|"https://pr-123.preview.example.com"| Edge
+  Admin["運用者のブラウザ"] -->|"https://api.preview.example.com/admin"| Edge
+
+  Edge["TLS + Cloudflare Access\n（Cloudflare Tunnel など）"] -->|"HTTP"| Hatch
+
+  subgraph Host["コンテナ 1 つ"]
+    Hatch["hatch\n(Node.js)"] --- DB[("SQLite\nhatch.db")]
+  end
+
+  Hatch -->|"RunMicrovm / AuthToken\nTerminate / DeleteImage"| AWS["AWS Lambda MicroVMs"]
+  Hatch -->|"HTTP / WebSocket\n+ X-aws-proxy-auth"| AWS
+```
+
+`hatch` 自体は平文の HTTP だけを話します。TLS、ワイルドカードのホスト名、利用者の認証は前段に任せます。参考構成では Cloudflare Tunnel と Cloudflare Access（Zero Trust）を使うので、外から届くポートを開ける必要がありません。
+
+## 主な機能
+
+- **1 プロセス・1 ファイル**: キューも外部データベースも、特定プラットフォーム専用の実行環境も要りません。状態はすべて SQLite データベース 1 つに入り、環境への変更は 1 回のトランザクションで行います。再起動しても、前のプロセスが止まったところから続きます。
+- **アクセスで起動、起動は 1 回だけ**: `pr-123.preview.example.com` への最初のアクセスで MicroVM を起動します。同時に来たリクエストは同じ起動を待ち、AWS が `RUNNING` を返すまでは中継しません。起動中に再登録や破棄があった場合は、できあがった MicroVM を使わずに終了します。
+- **8 時間ごとの自動ローテーション**: Lambda MicroVMs の最大稼働時間（8 時間 = 28,800 秒）に対して、実効 TTL を **7 時間 45 分**とし、古い MicroVM を終了して新しいものに入れ替えます。
+- **自動復旧するプロキシ**: MicroVM が予期せず終了した場合（endpoint が `404` / `410` / `502` を返すか接続を受け付けなくなり、AWS が `TERMINATED` / `NOT_FOUND` を返す）や JWE トークンが失効した場合（`403`）は、状態を確認し、トークンの再発行か MicroVM の再作成を行ってからリクエストを再送します。
+- **HTTP と WebSocket に対応**: `X-aws-proxy-auth` / `X-aws-proxy-port` / `X-Forwarded-Host` / `X-Forwarded-Proto` を付けて中継します。HTTP は Hono のプロキシヘルパーでリバースプロキシし、双方向ともストリームで流します。`Upgrade: websocket`（ActionCable など）はそのまま通します。
+- **コールドスタート用のローディング画面**: `COLD_START_LOADING_PAGE=true` のとき、起動中に届いたブラウザのページ遷移（`Accept: text/html`）には、3 秒ごとに自動で再読み込みする軽量な `503` ページを返し、その裏で MicroVM を起動します。
+- **自動の片付け**: 最後の登録から `ZOMBIE_TTL_DAYS`（既定 14 日）が過ぎた環境は、PR クローズの通知を取りこぼしていても自動で破棄します。終了や削除に失敗したリソースは記録しておき、再起動をまたいでも 10 分ごとに再試行します。
+- **Cloudflare Access の検証を内蔵**: プレビュー、WebSocket、管理画面のすべてのリクエストで Access の JWT を `hatch` 自身が検証します。Cloudflare を経由しないリクエストも拒否できます。
+- **管理画面**: `https://<API_HOSTNAME>/admin` で環境の一覧・状態・削除待ちの確認や手動破棄ができます。
+- **アクセスキーではなくロールで**: AWS の認証情報は標準の認証チェーンから取得します。インスタンスロールやタスクロールを使えば、長期のアクセスキーを保存せずに済みます。
+
+## クイックスタート（ローカル）
+
+`hatch` は TypeScript のソースを Node.js でそのまま実行します（バージョンは [`.nvmrc`](.nvmrc) を参照）。ビルドは不要です。
+
+```bash
+npm ci
+cp .env.example .env
+npm run dev
+```
+
+- **管理画面**: `http://api.localhost:8787/admin`（`localhost` では、Access を設定するまで検証を省略します）
+- **管理 API**: `http://api.localhost:8787/api/envs` と `/api/envs/:envId/*`
+- **プレビュー URL**: `http://<envId>.localhost:8787`
+
+イメージ登録・一覧・管理画面は AWS の認証情報がなくても動きます。MicroVM の起動には、手元の AWS CLI と同じ認証情報（`aws sso login`、`AWS_PROFILE`、環境変数など）を使います。
+
+型チェックとテストは次のとおりです。
+
+```bash
+npm run typecheck
+npm test
+```
+
+### AWS Emulator を使ったテスト
+
+`npm test` は MicroVM のバックエンドを偽物に差し替えて動かします。これとは別に、AWS アカウントなしで本物の AWS クライアント・認証チェーン・中継経路を通すテストがあります。相手は [AWS Emulator](https://github.com/aws/aws-emulator) で、Lambda MicroVMs の API を実装し、小さなゲストプログラムを MicroVM として動かし、endpoint で `X-aws-proxy-auth` を検証します。
+
+```bash
+test/emulator/run-in-docker.sh                          # macOS / Linux（Docker が必要）
+test/emulator/with-emulator.sh npm run test:emulator    # aws-emulator を入れた Linux
+```
+
+確認するのは、初回アクセスでの起動、ゲストへの中継、MicroVM が受け付けなくなったトークンの再発行、サスペンドした MicroVM の復帰（トークンが失効している場合を含む）、コールドスタート画面、`hatch` の知らないところで終了した MicroVM の作り直し、再登録、そして AWS が最初はイメージ削除を拒否する場合を含む破棄です。WebSocket は対象外です（エミュレーターのゲストが対応していません）。CI のワークフローにも、このテスト用のジョブを入れてあります。
+
+起動中の `hatch` を自分でエミュレーターに向けるときは、`AWS_ENDPOINT_URL`（設定リファレンスを参照）に加えて、エミュレーターの認証情報ファイルと `NODE_EXTRA_CA_CERTS` を設定します。[`test/emulator/with-emulator.sh`](test/emulator/with-emulator.sh) がその手順です。
+
+## デプロイ手順
+
+`hatch` を動かす場所に必要なものは 3 つです。
+
+- **インスタンスは 1 つだけ**: 起動の重複防止はプロセス内で行うため、同じデータベースに対して複数のレプリカを動かさないでください。
+- **永続するローカルディスク**: SQLite ファイル（`DATABASE_PATH`。コンテナイメージでは `/data/hatch.db`）を置きます。EFS や NFS などのネットワークファイルシステムでは SQLite のロックが正しく働かないため、マシン自身のディスク（EBS など）上のボリュームを使ってください。
+- **TLS を終端する前段のプロキシ**: `API_HOSTNAME` と `*.PREVIEW_BASE_DOMAIN` を HTTP で `hatch` に転送します。
+
+以下は、AWS のインスタンスと Cloudflare Tunnel を使う場合の手順です（[`examples/deploy/`](examples/deploy/)）。
+
+### 1. AWS IAM ポリシーの設定
+
+[`examples/aws/hatch-role-policy.json`](examples/aws/hatch-role-policy.json) を付けた IAM ロールを作り、`hatch` を動かすインスタンスに割り当てます。
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "lambda:RunMicrovm",
+        "lambda:GetMicrovm",
+        "lambda:TerminateMicrovm",
+        "lambda:CreateMicrovmAuthToken",
+        "lambda:DeleteMicrovmImage"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+ロールを使えないマシンでは、同じポリシーを付けた IAM ユーザーの `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` を設定してください。
+
+### 2. Cloudflare Tunnel と Access の設定
+
+1. Cloudflare Zero Trust でトンネルを作り、`api.preview.example.com` と `*.preview.example.com` の 2 つの公開ホスト名を `http://hatch:8787` に向けます。`*.preview.example.com` には、`<tunnel-id>.cfargotunnel.com` を指すプロキシ有効のワイルドカード `CNAME` レコードを追加します。
+2. `api.preview.example.com/admin` を対象にした Access アプリケーションを作り、AUD タグを控えます（`CF_ACCESS_ADMIN_AUD`）。
+3. プレビューも保護する場合は、`*.preview.example.com` を対象にした Access アプリケーションを作り、AUD タグを控えます（`CF_ACCESS_AUD`）。
+
+> [!NOTE]
+> CI が `X-CI-Secret` でアクセスできるよう、`<API_HOSTNAME>` の `/api/*` は Access ポリシーの対象に含めないでください。
+
+### 3. 起動
+
+```bash
+cd examples/deploy
+cp .env.example .env   # トンネルのトークン、ホスト名、CI シークレット、Access の設定
+docker compose up -d
+```
+
+[`compose.yml`](examples/deploy/compose.yml) は `hatch` と `cloudflared` を並べて動かします。`hatch` のポートはホストに公開しないので、入口はトンネルだけになります。新しいバージョンに入れ替えるときは、ビルドし直してもう一度 `docker compose up -d` を実行します。状態は `hatch-data` ボリュームに残り、稼働中の MicroVM は新しいプロセスがそのまま引き継ぎます。
+
+### 状態と復旧
+
+`hatch` が持つ情報はすべて SQLite ファイルに入っているので、バックアップはボリューム（またはファイル）のコピーだけで足ります。ファイルを失っても、手作業での修復は要りません。プレビューは CI が次に登録したときに戻り、動いていた MicroVM はアイドルで停止して 8 時間以内に期限切れになり、残ったイメージは後述の日次 sweep ワークフローが片付けます。
+
+## 設定リファレンス
+
+設定はすべて環境変数です（ローカルでは `.env`、本番ではコンテナの環境変数）。
+
+| 変数名 | 必須 | 既定値 | 説明 |
+| :--- | :--- | :--- | :--- |
+| `API_HOSTNAME` | Yes | — | `/api/*` と `/admin` を提供するホスト名 |
+| `PREVIEW_BASE_DOMAIN` | Yes | — | プレビューのベースドメイン（`<envId>.<PREVIEW_BASE_DOMAIN>`） |
+| `CI_WEBHOOK_SECRET` | Yes | — | `X-CI-Secret` ヘッダーと照合する共有シークレット |
+| `AWS_REGION` | Yes | — | Lambda MicroVMs を動かす AWS リージョン |
+| `APP_TARGET_PORT` | No | `8080` | MicroVM 内でアプリが待ち受けるポート |
+| `PORT` / `HOST` | No | `8787` / `0.0.0.0` | `hatch` が待ち受けるアドレス |
+| `DATABASE_PATH` | No | `./data/hatch.db` | SQLite データベースのファイル |
+| `COLD_START_LOADING_PAGE` | No | `true` | 起動中のブラウザに自動再読み込みの HTML（`503`）を返す |
+| `ZOMBIE_TTL_DAYS` | No | `14` | 最後の登録から環境を自動破棄するまでの日数 |
+| `SWEEP_INTERVAL_SECONDS` | No | `60` | 期限切れの環境と、再試行時刻が来た片付けを処理する間隔 |
+| `AWS_ENDPOINT_URL` | No | — | AWS の API 呼び出しを AWS ではなくこの URL に送る（ローカルの AWS Emulator など。`AWS_ENDPOINT_URL_LAMBDA` があればそちらを優先）。本番では設定しないこと |
+| `AWS_MICROVM_EXECUTION_ROLE_ARN` | No | — | `RunMicrovm` に渡す IAM 実行ロールの ARN |
+| `AWS_EGRESS_NETWORK_CONNECTORS` | No | — | Egress Network Connector の ARN（カンマ区切り） |
+| `CF_ACCESS_TEAM_DOMAIN` | Access 利用時 | — | Cloudflare Access のチームドメイン（例: `your-team.cloudflareaccess.com`） |
+| `CF_ACCESS_ADMIN_AUD` | `/admin` 利用時 | — | `<API_HOSTNAME>/admin` を保護する Access アプリケーションの AUD（未設定なら `503` で閉じる） |
+| `CF_ACCESS_AUD` | No | — | プレビューのサブドメインを保護する Access アプリケーションの AUD（`CF_ACCESS_TEAM_DOMAIN` が必要。未設定ならプレビューは誰でも開ける） |
+
+AWS の認証情報は、AWS 標準の認証チェーン（インスタンスロールやタスクロール、`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`、共有設定ファイルや SSO）から取得します。
+
+## 管理 API
+
+`/api/envs` 以下はすべて `X-CI-Secret` ヘッダーが必須です。`:envId` は有効な DNS ラベル（英小文字・数字・ハイフン、63 文字以内）のみ受け付けます。
+
+### 環境の一覧
+
+```bash
+curl "https://api.preview.example.com/api/envs" \
+  -H "X-CI-Secret: $CI_WEBHOOK_SECRET"
+```
+
+登録中の環境を、hatch が記録している状態（AWS には問い合わせません）とあわせて、更新が新しい順に返します。破棄済み・破棄中の環境は含みません。
+
+```json
+{
+  "envs": [
+    {
+      "envId": "pr-123",
+      "state": "running",
+      "url": "https://pr-123.preview.example.com/",
+      "imageIdentifier": "arn:aws:lambda:ap-northeast-1:123456789012:microvm-image:pr-123",
+      "imageVersion": "3",
+      "microvmId": "...",
+      "registeredAt": "2026-11-20T01:23:45.000Z",
+      "updatedAt": "2026-11-24T05:00:00.000Z",
+      "createdAt": "2026-11-24T05:01:10.000Z",
+      "expiresAt": "2026-11-24T12:46:10.000Z",
+      "zombieAt": "2026-12-08T05:00:00.000Z"
+    }
+  ]
+}
+```
+
+`state` は `running`（MicroVM の記録があり、稼働期限内。AWS 側で先に終了していた場合は、次のアクセスで作り直します）、`booting`、`idle`（登録済みで MicroVM 未起動）のいずれかです。`zombieAt` は、再登録されなければ環境を自動で破棄する時刻です。AWS リソースの削除を再試行待ちのときは `cleanupPending` が付きます。
+
+### イメージの登録
+
+```bash
+curl -X POST "https://api.preview.example.com/api/envs/pr-123/register" \
+  -H "Content-Type: application/json" \
+  -H "X-CI-Secret: $CI_WEBHOOK_SECRET" \
+  -d '{"imageIdentifier":"arn:aws:lambda:ap-northeast-1:123456789012:microvm-image:pr-123"}'
+```
+
+互換エイリアスとして `imageId`、任意項目として `imageVersion` も指定できます。
+
+同じ環境に何度登録しても構いません。古い MicroVM を終了し、次のアクセスで新しいイメージを起動します。
+
+### 状態の確認
+
+```bash
+curl "https://api.preview.example.com/api/envs/pr-123/status" \
+  -H "X-CI-Secret: $CI_WEBHOOK_SECRET"
+```
+
+### 環境の破棄
+
+```bash
+curl -X DELETE "https://api.preview.example.com/api/envs/pr-123/destroy" \
+  -H "X-CI-Secret: $CI_WEBHOOK_SECRET"
+```
+
+稼働中の MicroVM を終了し、イメージと環境の登録を削除します。AWS 側の削除に一部失敗した場合は、残ったリソースを `cleanupPending` に入れて `502` を返し、10 分ごとに自動で再試行します。登録のない環境を破棄しても成功として扱います。
+
+## CI 連携の例（GitHub Actions）
+
+[`examples/github-actions/`](examples/github-actions/) に、プレビューしたいアプリ側のリポジトリに置くワークフローの例があります。DB は、アプリとは別の外部 DB（PostgreSQL）に PR ごとのデータベースを作る前提です。
+
+| ワークフロー | タイミング | やること |
+| :--- | :--- | :--- |
+| [`preview-deploy.yml`](examples/github-actions/preview-deploy.yml) | PR の作成・更新 | アプリのイメージを ECR に push → PR 用 DB の作成と seed → MicroVM イメージの作成 / 更新 → `hatch` に登録 → 古いバージョンの削除 → PR にプレビューの URL をコメント |
+| [`preview-cleanup.yml`](examples/github-actions/preview-cleanup.yml) | PR のクローズ | `hatch` で破棄 → PR 用 DB の削除 → ECR のタグと S3 の成果物の削除 |
+| [`preview-sweep.yml`](examples/github-actions/preview-sweep.yml) | 毎日 / 手動 | 閉じた PR の DB と MicroVM イメージの取り残しを片付ける |
+
+### イメージの持ち方
+
+- **コンテナイメージ（ECR）**: `pr-<番号>-<ブランチ名>` をタグにして push し（タグに使えない文字は `-` に置き換えます）、同じブランチは同じタグを上書きします。タグの外れた古いイメージは、ECR のライフサイクル（[`examples/aws/ecr-lifecycle-policy.json`](examples/aws/ecr-lifecycle-policy.json)）で消えます。プレビュー専用のリポジトリを使ってください。
+- **MicroVM イメージ**: PR ごとに 1 つの名前（`preview-pr-<番号>`）で作り、push のたびに `update-microvm-image` で新しいバージョンを足します。イメージの数は PR の数で済み（1 リージョン 100 個まで）、バージョンは新しい 2 つだけを残して消します（1 イメージ 50 個まで）。直前のバージョンは、`hatch` が終了させたばかりの MicroVM がまだ使っていることがあるため残します。
+- `hatch` には同じ ARN を登録し直します。`hatch` は古い MicroVM を終了し、次のアクセスで最新のバージョンから起動します。
+- MicroVM は `arm64` なので、アプリのイメージは `arm64` でビルドします（例では arm64 のランナーを使います）。ベースのコンテナイメージは、公開イメージか同じアカウントの ECR から取得できるものに限られます。
+- MicroVM イメージは、アプリのイメージを digest で指定した `FROM` に、どのイメージから作ったかを書いた小さなファイルを `COPY` する Dockerfile から作ります。`FROM` だけで新しいレイヤーが無いと、OCI 形式で push したイメージ（`docker buildx` の既定）のビルドが `An unknown error occurred.` で失敗するためです。ビルドロールには、ECR から pull する権限が必要です。
+
+### DB のセットアップ
+
+ビルドしたアプリのイメージで `PREVIEW_DB_SETUP_COMMAND`（既定 `bin/rails db:prepare`）を実行します。データベースが無ければ作ってスキーマと seed を流し、あればマイグレーションだけを流すように、何度実行しても同じ結果になるコマンドにしてください。GitHub のランナーから DB に届く必要があります。届かない場合は、VPC 内のセルフホストランナーや ECS の one-off タスクで実行してください。
+
+MicroVM から VPC 内の DB に接続するには、egress の Network Connector を作り、`PREVIEW_EGRESS_CONNECTOR`（イメージのビルド時）と `hatch` の `AWS_EGRESS_NETWORK_CONNECTORS`（実行時）に設定します。
+
+### 片付け
+
+PR のクローズ時に片付けます。ただし、このジョブの失敗、`hatch` の自動破棄（放置 `ZOMBIE_TTL_DAYS` 日）、管理画面からの破棄では DB が残るため、`preview-sweep.yml` が毎日、開いていない PR の DB と MicroVM イメージを消します。AWS の `terminate` フックは、7 時間 45 分ごとの入れ替えや再登録でも呼ばれるため、片付けには使いません。
+
+### 設定
+
+1. 3 つのワークフローをアプリ側リポジトリの `.github/workflows/` に、`examples/github-actions/scripts/*.sh` を `.github/hatch/` にコピーします。
+2. AWS に次のものを用意します（ポリシーの例は [`examples/aws/`](examples/aws/)）。
+   - プレビュー専用の ECR リポジトリ（ライフサイクルは `ecr-lifecycle-policy.json`）
+   - コード成果物用の S3 バケット（ライフサイクルは `s3-lifecycle-configuration.json`。成果物はイメージのビルドが終われば不要なので、PR を閉じたときに消し損ねても 7 日で消えます）
+   - イメージのビルドロール（`build-role-policy.json`、信頼ポリシーは `build-role-trust-policy.json`）
+   - GitHub の OIDC プロバイダー（`token.actions.githubusercontent.com`、対象者 `sts.amazonaws.com`）と、それを信頼する CI 用ロール（`ci-role-policy.json`、信頼ポリシーは `ci-role-trust-policy.json`。`sub` はアプリのリポジトリに合わせます。`pull_request` は PR のワークフロー、`ref:refs/heads/main` は既定のブランチで動く sweep 用です）
+3. リポジトリの変数（`vars`）とシークレットを登録します。
+
+| 名前 | 種類 | 例 |
+| :--- | :--- | :--- |
+| `AWS_REGION` | vars | `ap-northeast-1` |
+| `PREVIEW_CI_ROLE_ARN` | vars | `arn:aws:iam::123456789012:role/app-preview-ci` |
+| `PREVIEW_ECR_REPOSITORY` | vars | `app-preview` |
+| `PREVIEW_ARTIFACT_BUCKET` | vars | `app-preview-artifacts` |
+| `PREVIEW_BUILD_ROLE_ARN` | vars | `arn:aws:iam::123456789012:role/app-preview-microvm-build` |
+| `HATCH_API_BASE_URL` | vars | `https://api.preview.example.com` |
+| `PREVIEW_BASE_DOMAIN` | vars | `preview.example.com` |
+| `PREVIEW_DB_SETUP_COMMAND` | vars（任意） | `bin/rails db:prepare` |
+| `PREVIEW_EGRESS_CONNECTOR` | vars（任意） | egress の Network Connector の ARN |
+| `CI_WEBHOOK_SECRET` | secrets | `hatch` の `CI_WEBHOOK_SECRET` と同じ値 |
+| `PREVIEW_DATABASE_URL_BASE` | secrets | `postgres://user:pass@db.example.internal:5432`（データベース名なし） |
+
+> [!NOTE]
+> `DATABASE_URL` は MicroVM イメージの環境変数として渡すため、イメージの設定を読める IAM の権限を持つ人には見えます。プレビュー用の DB ユーザーは、プレビュー用のデータベースだけを操作できる権限にしてください。
+
+## リバースプロキシとフレームワークの注意点
+
+プロキシ時、`hatch` は `X-Forwarded-Host: <envId>.<PREVIEW_BASE_DOMAIN>` と `X-Forwarded-Proto: https` を付与します。一方、アプリ側が受け取る `Host` ヘッダーは MicroVM のエンドポイント（`*.lambda-microvm.<region>.on.aws`）になります。
+
+### Rails の場合
+
+Host authorization と ActionCable の両方で許可が通るよう、`config/environments/production.rb`（または `staging.rb`）に以下を設定してください。
+
+```ruby
+# Rails が \A...(:port)?\z で囲むため、正規表現に \A / \z は書かない
+config.hosts << /[a-z0-9-]+\.preview\.example\.com/
+config.hosts << /[a-z0-9-]+\.lambda-microvm\.[a-z0-9-]+\.on\.aws/
+
+config.action_cable.allowed_request_origins = [%r{\Ahttps://[a-z0-9-]+\.preview\.example\.com\z}]
+```
+
+`hatch` はパス・クエリ・ヘッダー・ボディを保ったまま中継します。レスポンスは届いた分から順に流し、リダイレクトは追わずにブラウザへ返します。Fetch API で中継する都合で、次の 2 点だけ変わります。パスのドットセグメントは転送前に解決されます（`/a/../b` はアプリに `/b` として届きます）。アプリが圧縮して返したレスポンスは `hatch` が展開し、非圧縮で渡します。ブラウザ向けの圧縮は前段のプロキシ（Cloudflare）に任せます。
+
+## コントリビュート
+
+コントリビューションを歓迎します。開発手順や PR ガイドラインは [CONTRIBUTING.md](CONTRIBUTING.md) をご覧ください。
+
+## ライセンス
+
+[MIT](LICENSE)

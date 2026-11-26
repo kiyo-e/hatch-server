@@ -1,0 +1,33 @@
+# hatch behind a Cloudflare Tunnel: no inbound ports, TLS and Cloudflare Access handled by Cloudflare.
+#
+#   1. Create a tunnel in Cloudflare Zero Trust and add two public hostnames pointing to http://hatch:8787:
+#        api.preview.example.com   and   *.preview.example.com
+#      (add a proxied wildcard CNAME for *.preview.example.com to <tunnel-id>.cfargotunnel.com)
+#   2. Put the tunnel token and the hatch settings in .env next to this file (see .env.example)
+#   3. docker compose up -d
+#
+# AWS credentials come from the host's role (EC2 instance profile). On a machine
+# without a role, add AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY to .env instead.
+services:
+  hatch:
+    build: ../..
+    restart: unless-stopped
+    env_file: .env
+    # Keep this volume on the machine's own disk: SQLite is not reliable on network file systems (EFS, NFS).
+    volumes:
+      - hatch-data:/data
+    # Not published on the host: only cloudflared reaches it over the compose network.
+    expose:
+      - "8787"
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN in .env}
+    depends_on:
+      - hatch
+
+volumes:
+  hatch-data:
