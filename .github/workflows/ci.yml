@@ -8,6 +8,18 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      # The store tests run against SQLite and, with this set, against PostgreSQL as well.
+      TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v4
 
@@ -24,6 +36,15 @@ jobs:
   # The real server and AWS client against AWS Emulator's Lambda MicroVMs API (no AWS account needed).
   emulator:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
 
@@ -41,4 +62,10 @@ jobs:
           sudo apt-get install -y "$RUNNER_TEMP/aws-emulator.deb"
           aws-emulator -v
 
-      - run: test/emulator/with-emulator.sh npm run test:emulator
+      - name: Emulator tests (state in SQLite)
+        run: test/emulator/with-emulator.sh npm run test:emulator
+
+      - name: Emulator tests (state in PostgreSQL)
+        run: test/emulator/with-emulator.sh npm run test:emulator
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres

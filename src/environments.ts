@@ -13,6 +13,8 @@ const SUSPENDED_DURATION_SECONDS = 28800;
 const MAX_VM_DURATION_SECONDS = 28800;
 const MAX_BOOT_ATTEMPTS = 3;
 const COLD_START_RELOAD_SECONDS = 3;
+/** Retry-After for requests that failed because the store could not be read. */
+const STORE_RETRY_SECONDS = 5;
 // Cooldown after a RunMicrovm failure to avoid hammering AWS on repeated reloads.
 export const BOOT_FAILURE_BACKOFF_MS = 30 * 1000;
 // Rate-limit forced token refreshes / state checks triggered by upstream 403/404/502 responses.
@@ -370,7 +372,12 @@ export class PreviewEnvironment {
     request: ServeRequest,
     forward: (target: UpstreamTarget) => Promise<T>
   ): Promise<ServeOutcome<T>> {
-    const env = await this.currentEnv();
+    let env: EnvRecord | undefined;
+    try {
+      env = await this.currentEnv();
+    } catch (err) {
+      return this.storeUnavailable(err);
+    }
     if (!env) {
       return { kind: "not-registered" };
     }
@@ -407,6 +414,12 @@ export class PreviewEnvironment {
       console.error(`[env ${this.envId}] failed to serve request:`, err);
       return { kind: "unavailable", retryAfterSeconds: 5 };
     }
+  }
+
+  /** The store cannot be read (a database server may be down): viewers only learn that the preview is unavailable. */
+  private storeUnavailable(err: unknown): { kind: "unavailable"; retryAfterSeconds: number } {
+    console.error(`[env ${this.envId}] cannot read the environment from the store:`, err);
+    return { kind: "unavailable", retryAfterSeconds: STORE_RETRY_SECONDS };
   }
 
   private async forwardWithRecovery<T extends UpstreamResult>(
@@ -887,8 +900,17 @@ export class Environments {
     forward: (target: UpstreamTarget) => Promise<T>
   ): Promise<ServeOutcome<T>> {
     // Unknown ids are answered without keeping an object around for them.
-    if (!this.active.has(envId) && !(await this.store.getEnv(envId))) {
-      return { kind: "not-registered" };
+    if (!this.active.has(envId)) {
+      let registered: boolean;
+      try {
+        registered = (await this.store.getEnv(envId)) !== undefined;
+      } catch (err) {
+        console.error(`[env ${envId}] cannot read the environment from the store:`, err);
+        return { kind: "unavailable", retryAfterSeconds: STORE_RETRY_SECONDS };
+      }
+      if (!registered) {
+        return { kind: "not-registered" };
+      }
     }
     return this.env(envId).serve(request, forward);
   }

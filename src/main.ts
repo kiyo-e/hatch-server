@@ -3,12 +3,12 @@ import { loadConfig } from "./config.ts";
 import { Environments } from "./environments.ts";
 import { AwsMicroVmClient } from "./microvm.ts";
 import { createServer, shutdownServer } from "./server.ts";
-import { SqliteStore } from "./store-sqlite.ts";
+import { describeStore, openStore } from "./store.ts";
 
 const SHUTDOWN_GRACE_MS = 10_000;
 
 const config = loadConfig();
-const store = new SqliteStore(config.databasePath);
+const store = await openStore(config);
 const environments = new Environments(store, new AwsMicroVmClient(config.aws), {
   targetPort: config.aws.targetPort,
   coldStartLoadingPage: config.coldStartLoadingPage,
@@ -39,7 +39,7 @@ void sweep();
 server.listen(config.port, config.host, () => {
   console.log(
     `[hatch] listening on http://${config.host}:${config.port} ` +
-      `(api: ${config.apiHostname}, previews: *.${config.previewBaseDomain}, db: ${config.databasePath})`
+      `(api: ${config.apiHostname}, previews: *.${config.previewBaseDomain}, db: ${describeStore(config)})`
   );
   if (config.aws.endpointUrl) {
     console.warn(`[hatch] AWS API calls go to ${config.aws.endpointUrl}, not to AWS`);

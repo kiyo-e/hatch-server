@@ -33,7 +33,7 @@ flowchart LR
 
 ## 主な機能
 
-- **1 プロセス・1 ファイル**: キューも外部データベースも、特定プラットフォーム専用の実行環境も要りません。状態はすべて SQLite データベース 1 つに入り、環境への変更は 1 回のトランザクションで行います。再起動しても、前のプロセスが止まったところから続きます。
+- **1 プロセス・1 ファイル**: キューも外部データベースも、特定プラットフォーム専用の実行環境も要りません。状態はすべて SQLite データベース 1 つに入り、環境への変更は 1 回のトランザクションで行います。再起動しても、前のプロセスが止まったところから続きます。ディスクを持たない実行環境で動かすときは、状態を PostgreSQL に置くこともできます（[状態を PostgreSQL に置く](#状態を-postgresql-に置く)）。
 - **アクセスで起動、起動は 1 回だけ**: `pr-123.preview.example.com` への最初のアクセスで MicroVM を起動します。同時に来たリクエストは同じ起動を待ち、AWS が `RUNNING` を返すまでは中継しません。起動中に再登録や破棄があった場合は、できあがった MicroVM を使わずに終了します。
 - **8 時間ごとの自動ローテーション**: Lambda MicroVMs の最大稼働時間（8 時間 = 28,800 秒）に対して、実効 TTL を **7 時間 45 分**とし、古い MicroVM を終了して新しいものに入れ替えます。
 - **自動復旧するプロキシ**: MicroVM が予期せず終了した場合（endpoint が `404` / `410` / `502` を返すか接続を受け付けなくなり、AWS が `TERMINATED` / `NOT_FOUND` を返す）や JWE トークンが失効した場合（`403`）は、状態を確認し、トークンの再発行か MicroVM の再作成を行ってからリクエストを再送します。
@@ -67,6 +67,12 @@ npm run typecheck
 npm test
 ```
 
+状態ストアのテストは SQLite に対して動きます。テスト用にスキーマを作ってよい PostgreSQL があれば、`TEST_DATABASE_URL` を設定すると同じテストを PostgreSQL にも実行します（テストごとに専用のスキーマを作り、終わったら消します）。
+
+```bash
+TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres npm test
+```
+
 ### AWS Emulator を使ったテスト
 
 `npm test` は MicroVM のバックエンドを偽物に差し替えて動かします。これとは別に、AWS アカウントなしで本物の AWS クライアント・認証チェーン・中継経路を通すテストがあります。相手は [AWS Emulator](https://github.com/aws/aws-emulator) で、Lambda MicroVMs の API を実装し、小さなゲストプログラムを MicroVM として動かし、endpoint で `X-aws-proxy-auth` を検証します。
@@ -76,7 +82,7 @@ test/emulator/run-in-docker.sh                          # macOS / Linux（Docker
 test/emulator/with-emulator.sh npm run test:emulator    # aws-emulator を入れた Linux
 ```
 
-確認するのは、初回アクセスでの起動、ゲストへの中継、MicroVM が受け付けなくなったトークンの再発行、サスペンドした MicroVM の復帰（トークンが失効している場合を含む）、コールドスタート画面、`hatch` の知らないところで終了した MicroVM の作り直し、再登録、`AWS_SHELL_INGRESS` を有効にしたときのシェル接続の許可、そして AWS が最初はイメージ削除を拒否する場合を含む破棄です。WebSocket は対象外です（エミュレーターのゲストが対応していません）。CI のワークフローにも、このテスト用のジョブを入れてあります。
+確認するのは、初回アクセスでの起動、ゲストへの中継、MicroVM が受け付けなくなったトークンの再発行、サスペンドした MicroVM の復帰（トークンが失効している場合を含む）、コールドスタート画面、`hatch` の知らないところで終了した MicroVM の作り直し、再登録、`AWS_SHELL_INGRESS` を有効にしたときのシェル接続の許可、そして AWS が最初はイメージ削除を拒否する場合を含む破棄です。WebSocket は対象外です（エミュレーターのゲストが対応していません）。`TEST_DATABASE_URL` を設定すると、`hatch` の状態を PostgreSQL に置いた構成で同じテストを実行します。CI のワークフローでは、SQLite と PostgreSQL の両方で実行します。
 
 起動中の `hatch` を自分でエミュレーターに向けるときは、`AWS_ENDPOINT_URL`（設定リファレンスを参照）に加えて、エミュレーターの認証情報ファイルと `NODE_EXTRA_CA_CERTS` を設定します。[`test/emulator/with-emulator.sh`](test/emulator/with-emulator.sh) がその手順です。
 
@@ -84,8 +90,8 @@ test/emulator/with-emulator.sh npm run test:emulator    # aws-emulator を入れ
 
 `hatch` を動かす場所に必要なものは 3 つです。
 
-- **インスタンスは 1 つだけ**: 起動の重複防止はプロセス内で行うため、同じデータベースに対して複数のレプリカを動かさないでください。
-- **永続するローカルディスク**: SQLite ファイル（`DATABASE_PATH`。コンテナイメージでは `/data/hatch.db`）を置きます。EFS や NFS などのネットワークファイルシステムでは SQLite のロックが正しく働かないため、マシン自身のディスク（EBS など）上のボリュームを使ってください。
+- **インスタンスは 1 つだけ**: 起動の重複防止はプロセス内で行うため、同じデータベースに対して複数のレプリカを動かさないでください。入れ替えるときも、古いインスタンスを止めてから新しいインスタンスを起動します。
+- **永続するローカルディスク**: SQLite ファイル（`DATABASE_PATH`。コンテナイメージでは `/data/hatch.db`）を置きます。EFS や NFS などのネットワークファイルシステムでは SQLite のロックが正しく働かないため、マシン自身のディスク（EBS など）上のボリュームを使ってください。状態を PostgreSQL に置く場合、ディスクは要りません。
 - **TLS を終端する前段のプロキシ**: `API_HOSTNAME` と `*.PREVIEW_BASE_DOMAIN` を HTTP で `hatch` に転送します。
 
 以下は、AWS のインスタンスと Cloudflare Tunnel を使う場合の手順です（[`examples/deploy/`](examples/deploy/)）。
@@ -138,6 +144,21 @@ docker compose up -d
 
 `hatch` が持つ情報はすべて SQLite ファイルに入っているので、バックアップはボリューム（またはファイル）のコピーだけで足ります。ファイルを失っても、手作業での修復は要りません。プレビューは CI が次に登録したときに戻り、動いていた MicroVM はアイドルで停止して 8 時間以内に期限切れになり、残ったイメージは後述の日次 sweep ワークフローが片付けます。
 
+### 状態を PostgreSQL に置く
+
+既定では状態を SQLite ファイルに置きます。`DATABASE_URL` を設定すると、代わりに PostgreSQL に置きます。Fargate のようにディスクを持たない実行環境で動かす場合や、プレビュー用の PostgreSQL がすでにある場合に向いています。
+
+```bash
+DATABASE_URL=postgres://hatch:password@db.internal:5432/hatch
+```
+
+- テーブル（`hatch_envs`、`hatch_cleanups`、`hatch_schema_version`）は、最初の起動時に `hatch` が作ります。接続するユーザーには、テーブルを作る権限が必要です。名前に `hatch_` を付けてあるので、アプリと同じデータベースにも置けます。
+- **インスタンスが 1 つだけ、という制約は変わりません。** 起動の重複防止はプロセス内で行っていて、データベースでは行いません。ローリングデプロイのように新旧のインスタンスが同時に動く入れ替え方は避けてください。
+- `hatch` は、プレビューへのリクエストのたびにデータベースを 1 回読みます。`hatch` と同じネットワーク（VPC）にあるデータベースを使ってください。データベースに届かない間、プレビューは `502` を返し、届くようになれば元に戻ります。
+- TLS の指定（`sslmode` など）は、Node.js の [`pg`](https://node-postgres.com/features/ssl) の接続文字列の扱いに従います。
+- SQLite のファイルから移す機能はありません。切り替えたあとは、CI が次にイメージを登録した時点でプレビューが戻ります（ファイルを失った場合と同じ扱いです）。
+- バックアップは、データベース側の仕組みをそのまま使えます。
+
 ## 設定リファレンス
 
 設定はすべて環境変数です（ローカルでは `.env`、本番ではコンテナの環境変数）。
@@ -151,6 +172,7 @@ docker compose up -d
 | `APP_TARGET_PORT` | No | `8080` | MicroVM 内でアプリが待ち受けるポート |
 | `PORT` / `HOST` | No | `8787` / `0.0.0.0` | `hatch` が待ち受けるアドレス |
 | `DATABASE_PATH` | No | `./data/hatch.db` | SQLite データベースのファイル |
+| `DATABASE_URL` | No | — | PostgreSQL の接続 URL（`postgres://…`）。設定すると、状態を SQLite ファイルではなく PostgreSQL に置く（[状態を PostgreSQL に置く](#状態を-postgresql-に置く)を参照） |
 | `COLD_START_LOADING_PAGE` | No | `true` | 起動中のブラウザに自動再読み込みの HTML（`503`）を返す |
 | `ZOMBIE_TTL_DAYS` | No | `14` | 最後の登録から環境を自動破棄するまでの日数 |
 | `SWEEP_INTERVAL_SECONDS` | No | `60` | 期限切れの環境と、再試行時刻が来た片付けを処理する間隔 |

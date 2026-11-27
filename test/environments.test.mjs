@@ -881,6 +881,32 @@ test("late answer: a MicroVM that can be neither recorded nor queued is terminat
   assert.deepEqual(w.aws.terminated, ["mvm-1"]);
 });
 
+test("a store that cannot be read makes the preview unavailable instead of failing the request", async (t) => {
+  const logged = t.mock.method(console, "error", () => {});
+  const store = new SqliteStore(":memory:");
+  const aws = createFakeAws();
+  const envs = new Environments(store, aws, ENV_OPTIONS);
+  const serve = () => envs.serve("pr-1", { browserNavigation: false, retryable: true }, async () => ({ status: 200, discard() {} }));
+  await envs.register("pr-1", "img-1");
+  const getEnv = store.getEnv;
+  const down = async () => {
+    throw new Error("connection refused");
+  };
+
+  // Down before the first request, and down again once the environment is in use.
+  store.getEnv = down;
+  assert.deepEqual(await serve(), { kind: "unavailable", retryAfterSeconds: 5 });
+  store.getEnv = getEnv;
+  assert.equal((await serve()).kind, "upstream");
+  store.getEnv = down;
+  assert.deepEqual(await serve(), { kind: "unavailable", retryAfterSeconds: 5 });
+  assert.equal(logged.mock.callCount(), 2);
+
+  store.getEnv = getEnv;
+  assert.equal((await serve()).kind, "upstream");
+  assert.equal(aws.count("run"), 1);
+});
+
 test("late answer: an environment is busy for as long as a request is waiting for the store", async () => {
   const w = setup();
   await w.env.register("img-v1");

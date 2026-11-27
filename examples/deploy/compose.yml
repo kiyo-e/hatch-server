@@ -14,6 +14,7 @@ services:
     restart: unless-stopped
     env_file: .env
     # Keep this volume on the machine's own disk: SQLite is not reliable on network file systems (EFS, NFS).
+    # With DATABASE_URL set in .env the state is kept in PostgreSQL and this volume stays empty.
     volumes:
       - hatch-data:/data
     # Not published on the host: only cloudflared reaches it over the compose network.

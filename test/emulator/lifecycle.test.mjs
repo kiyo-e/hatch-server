@@ -6,7 +6,8 @@ import { loadConfig } from "../../src/config.ts";
 import { CLEANUP_RETRY_DELAY_MS, Environments } from "../../src/environments.ts";
 import { AwsMicroVmClient } from "../../src/microvm.ts";
 import { createServer, shutdownServer } from "../../src/server.ts";
-import { SqliteStore } from "../../src/store-sqlite.ts";
+import { openStore } from "../../src/store.ts";
+import { TEST_DATABASE_URL, createPostgresSchema } from "../helpers/stores.mjs";
 import {
   ENDPOINT,
   buildGuestImage,
@@ -30,6 +31,8 @@ import {
 //
 // Run with `npm run test:emulator` while an emulator is running (see README, "Testing against
 // AWS Emulator"). The tests in this file build on each other and run in order.
+//
+// The state is kept in SQLite, or in PostgreSQL when TEST_DATABASE_URL is set.
 
 if (!ENDPOINT) {
   throw new Error("AWS_ENDPOINT_URL is not set. Start AWS Emulator and point the environment at it first.");
@@ -39,16 +42,19 @@ const API = "api.preview.example.com";
 const CI = { "X-CI-Secret": "emulator-test", "Content-Type": "application/json" };
 const run = `hatch-${Date.now().toString(36)}`;
 
-/** A complete hatch server on its own port, configured like `main.ts` does plus `env`. */
-function createHatch(env = {}) {
+/** A complete hatch server on its own port and its own database, configured like `main.ts` does plus `env`. */
+async function createHatch(env = {}) {
+  const schema = TEST_DATABASE_URL ? await createPostgresSchema() : null;
   const config = loadConfig({
     ...process.env,
     API_HOSTNAME: API,
     PREVIEW_BASE_DOMAIN: "preview.example.com",
     CI_WEBHOOK_SECRET: "emulator-test",
+    DATABASE_PATH: ":memory:",
+    DATABASE_URL: schema?.url,
     ...env,
   });
-  const store = new SqliteStore(":memory:");
+  const store = await openStore(config);
   const environments = new Environments(store, new AwsMicroVmClient(config.aws), {
     targetPort: config.aws.targetPort,
     coldStartLoadingPage: true,
@@ -93,11 +99,12 @@ function createHatch(env = {}) {
       await environments.settled();
       await shutdownServer(server, 0);
       await store.close();
+      await schema?.drop();
     },
   };
 }
 
-const hatch = createHatch();
+const hatch = await createHatch();
 const { environments, request, api, preview, hatchStatus } = hatch;
 let imageArn;
 
@@ -265,7 +272,7 @@ test("with AWS_SHELL_INGRESS on, new MicroVMs accept shell connections next to H
   assert.match(JSON.stringify(refused.body), /SHELL_INGRESS/);
 
   // A second hatch server with the setting on, and an image of its own.
-  const shellHatch = createHatch({ AWS_SHELL_INGRESS: "true" });
+  const shellHatch = await createHatch({ AWS_SHELL_INGRESS: "true" });
   await shellHatch.listen();
   t.after(() => shellHatch.close());
   const shellImage = await buildGuestImage(`${run}-shell`);

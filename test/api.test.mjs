@@ -7,6 +7,7 @@ import { previewUrl } from "../src/admin.ts";
 import { createApiApp } from "../src/api.ts";
 import { loadConfig } from "../src/config.ts";
 import { Environments } from "../src/environments.ts";
+import { describeStore } from "../src/store.ts";
 import { SqliteStore } from "../src/store-sqlite.ts";
 
 const jwks = installJwksEndpoint();
@@ -314,6 +315,16 @@ test("config: requires the essential variables and applies defaults", () => {
   assert.equal(config.aws.shellIngress, false);
   assert.equal(createWorld({ env: { AWS_SHELL_INGRESS: " true " } }).config.aws.shellIngress, true);
   assert.equal(createWorld({ env: { AWS_SHELL_INGRESS: "1" } }).config.aws.shellIngress, false);
+
+  // The state is kept in the SQLite file unless a PostgreSQL URL is given.
+  assert.equal(config.databasePath, "./data/hatch.db");
+  assert.equal(config.databaseUrl, undefined);
+  const postgres = createWorld({ env: { DATABASE_URL: " postgresql://hatch:s3cret@db.internal:5433/previews?sslmode=require " } }).config;
+  assert.equal(postgres.databaseUrl, "postgresql://hatch:s3cret@db.internal:5433/previews?sslmode=require");
+  assert.throws(() => createWorld({ env: { DATABASE_URL: "mysql://db.internal/previews" } }), /DATABASE_URL must be a postgres:\/\/ URL/);
+  // The startup log names the database without the credentials.
+  assert.equal(describeStore(config), "sqlite ./data/hatch.db");
+  assert.equal(describeStore(postgres), "postgres db.internal:5433/previews");
 
   // Same variables as the AWS SDKs: the service-specific one wins, and a trailing slash is dropped.
   const env = (extra) => createWorld({ env: extra }).config.aws.endpointUrl;

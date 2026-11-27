@@ -33,7 +33,7 @@ flowchart LR
 
 ## Features
 
-- **One Process, One File**: No queue, no external database, no platform-specific runtime. All state lives in one SQLite database, every change to an environment is a single transaction, and a restart picks up exactly where the previous process left off.
+- **One Process, One File**: No queue, no external database, no platform-specific runtime. All state lives in one SQLite database, every change to an environment is a single transaction, and a restart picks up exactly where the previous process left off. Where the process has no disk of its own, the state can live in PostgreSQL instead (see [State in PostgreSQL](#state-in-postgresql)).
 - **Boot on Demand, Exactly Once**: The first request to `pr-123.preview.example.com` boots its MicroVM. Concurrent requests share that one boot, nothing is relayed before AWS reports the MicroVM `RUNNING`, and a boot that finishes after the environment was re-registered or destroyed is discarded and terminated.
 - **Transparent 8-Hour Rotation**: AWS Lambda MicroVMs have an 8-hour (28,800s) maximum lifetime. `hatch` enforces a **7h 45m** effective TTL and transparently provisions a replacement MicroVM while terminating the old one.
 - **Self-Healing Proxy**: If a MicroVM terminates unexpectedly (its endpoint answers `404` / `410` / `502` or stops accepting connections, and AWS reports it `TERMINATED` / `NOT_FOUND`) or a proxy JWE token expires (`403`), `hatch` verifies state, re-issues tokens or re-provisions, and retries the request.
@@ -67,6 +67,12 @@ npm run typecheck
 npm test
 ```
 
+The store tests run against SQLite. Given a PostgreSQL server they may create schemas in, set `TEST_DATABASE_URL` to run the same tests against PostgreSQL as well (each test gets a schema of its own and drops it afterwards):
+
+```bash
+TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres npm test
+```
+
 ### Testing against AWS Emulator
 
 `npm test` uses a fake MicroVM backend. To exercise the real AWS client, credential chain and proxy path without an AWS account, a second suite runs the server against [AWS Emulator](https://github.com/aws/aws-emulator), which implements the Lambda MicroVMs API, runs a small guest program as the MicroVM, and enforces `X-aws-proxy-auth` on its endpoint:
@@ -76,7 +82,7 @@ test/emulator/run-in-docker.sh                          # macOS or Linux, needs 
 test/emulator/with-emulator.sh npm run test:emulator    # Linux with aws-emulator installed
 ```
 
-The suite covers boot on first request, relaying to the guest, re-issuing a token the MicroVM no longer accepts, resuming a suspended MicroVM (with and without an expired token), the cold-start page, replacing a MicroVM terminated behind `hatch`'s back, re-registration, shell access being granted when `AWS_SHELL_INGRESS` is on, and destroy including an image deletion AWS refuses at first. WebSockets are not covered (the emulator's guest has no WebSocket support). The CI workflow has a job for this suite.
+The suite covers boot on first request, relaying to the guest, re-issuing a token the MicroVM no longer accepts, resuming a suspended MicroVM (with and without an expired token), the cold-start page, replacing a MicroVM terminated behind `hatch`'s back, re-registration, shell access being granted when `AWS_SHELL_INGRESS` is on, and destroy including an image deletion AWS refuses at first. WebSockets are not covered (the emulator's guest has no WebSocket support). With `TEST_DATABASE_URL` set, the same suite runs with `hatch` keeping its state in PostgreSQL. The CI workflow runs it both ways.
 
 To point a running `hatch` at the emulator yourself, set `AWS_ENDPOINT_URL` (see Configuration) together with the emulator's credential files and `NODE_EXTRA_CA_CERTS`, as [`test/emulator/with-emulator.sh`](test/emulator/with-emulator.sh) does.
 
@@ -84,8 +90,8 @@ To point a running `hatch` at the emulator yourself, set `AWS_ENDPOINT_URL` (see
 
 `hatch` needs three things from where it runs:
 
-- **Exactly one instance.** Boots are deduplicated inside the process, so do not run several replicas against the same database.
-- **A persistent local disk** for the SQLite file (`DATABASE_PATH`, `/data/hatch.db` in the container image). Use a volume on the machine's own disk (e.g. EBS), not a network file system such as EFS or NFS: SQLite's locking is not reliable there.
+- **Exactly one instance.** Boots are deduplicated inside the process, so do not run several replicas against the same database. When replacing it, stop the old instance before starting the new one.
+- **A persistent local disk** for the SQLite file (`DATABASE_PATH`, `/data/hatch.db` in the container image). Use a volume on the machine's own disk (e.g. EBS), not a network file system such as EFS or NFS: SQLite's locking is not reliable there. No disk is needed when the state is kept in PostgreSQL.
 - **A TLS-terminating proxy in front** that forwards `API_HOSTNAME` and `*.PREVIEW_BASE_DOMAIN` to it over HTTP.
 
 The steps below use an AWS instance with a Cloudflare Tunnel, as in [`examples/deploy/`](examples/deploy/).
@@ -138,6 +144,21 @@ docker compose up -d
 
 Everything `hatch` knows is in the SQLite file, so backing up the volume (or copying the file) is the whole backup story. If the file is lost, nothing needs to be repaired by hand: previews come back the next time CI registers them, MicroVMs that were running suspend when idle and expire within 8 hours, and the daily sweep workflow below removes leftover images.
 
+### State in PostgreSQL
+
+By default the state is kept in the SQLite file. With `DATABASE_URL` set it is kept in PostgreSQL instead, which suits runtimes without a disk of their own (Fargate and the like) and setups that already run a PostgreSQL for the previews.
+
+```bash
+DATABASE_URL=postgres://hatch:password@db.internal:5432/hatch
+```
+
+- `hatch` creates its tables (`hatch_envs`, `hatch_cleanups`, `hatch_schema_version`) on first start, so the user it connects as must be allowed to create tables. The `hatch_` prefix lets them share a database with an application.
+- **Still exactly one instance.** Boots are deduplicated inside the process, not by the database. Avoid rolling deployments, which run the old and the new instance side by side.
+- `hatch` reads the database once per preview request, so use a database in the same network (VPC) as `hatch`. While the database is unreachable previews answer `502`, and they recover by themselves once it is back.
+- TLS options such as `sslmode` are interpreted by the Node.js [`pg`](https://node-postgres.com/features/ssl) client.
+- There is no migration from the SQLite file. After switching, previews come back the next time CI registers their images, exactly as after losing the file.
+- Backups are whatever the database already provides.
+
 ## Configuration
 
 All settings are environment variables (`.env` locally, the container environment in production).
@@ -151,6 +172,7 @@ All settings are environment variables (`.env` locally, the container environmen
 | `APP_TARGET_PORT` | No | `8080` | Listening port inside the MicroVM |
 | `PORT` / `HOST` | No | `8787` / `0.0.0.0` | Address `hatch` listens on |
 | `DATABASE_PATH` | No | `./data/hatch.db` | SQLite database file |
+| `DATABASE_URL` | No | — | PostgreSQL connection URL (`postgres://…`). When set, the state is kept in PostgreSQL instead of the SQLite file (see [State in PostgreSQL](#state-in-postgresql)) |
 | `COLD_START_LOADING_PAGE` | No | `true` | Return auto-reloading HTML (`503`) to browsers while booting |
 | `ZOMBIE_TTL_DAYS` | No | `14` | Days after the last registration before an environment is destroyed automatically |
 | `SWEEP_INTERVAL_SECONDS` | No | `60` | How often expired environments and due cleanup retries are processed |

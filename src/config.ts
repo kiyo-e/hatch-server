@@ -5,8 +5,10 @@ export interface Config {
   /** Address and port the HTTP server listens on. */
   host: string;
   port: number;
-  /** SQLite database file (":memory:" keeps state in memory only). */
+  /** SQLite database file (":memory:" keeps state in memory only). Not used when `databaseUrl` is set. */
   databasePath: string;
+  /** PostgreSQL connection URL: keeps the state in that database instead of the SQLite file. */
+  databaseUrl?: string;
   /** Hostname serving the Management API and Admin UI. */
   apiHostname: string;
   /** Previews are served at <envId>.<previewBaseDomain>. */
@@ -61,10 +63,16 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     throw new Error(`Missing required environment variables: ${missing.join(", ")}`);
   }
 
+  const databaseUrl = optional(env.DATABASE_URL);
+  if (databaseUrl && !/^postgres(ql)?:\/\//i.test(databaseUrl)) {
+    throw new Error("DATABASE_URL must be a postgres:// URL (leave it unset to use the SQLite file at DATABASE_PATH)");
+  }
+
   return {
     host: optional(env.HOST) ?? "0.0.0.0",
     port: positiveInt(env.PORT, 8787, 65535),
     databasePath: optional(env.DATABASE_PATH) ?? "./data/hatch.db",
+    databaseUrl,
     apiHostname: env.API_HOSTNAME!.trim().toLowerCase(),
     previewBaseDomain: env.PREVIEW_BASE_DOMAIN!.trim().toLowerCase(),
     ciWebhookSecret: env.CI_WEBHOOK_SECRET!,

@@ -10,6 +10,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 COPY src ./src
 
 # The SQLite database lives here; mount a volume to keep it across container replacements.
+# (Not used when DATABASE_URL points hatch at a PostgreSQL database.)
 RUN mkdir /data && chown node:node /data
 VOLUME /data
 ENV DATABASE_PATH=/data/hatch.db PORT=8787

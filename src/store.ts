@@ -94,3 +94,25 @@ export interface Store {
   /** Environments that are gone but still have resources waiting to be deleted. */
   destroyingEnvIds(): Promise<string[]>;
 }
+
+/** Where the state is kept, without credentials: for the startup log. */
+export function describeStore(config: { databasePath: string; databaseUrl?: string }): string {
+  if (!config.databaseUrl) return `sqlite ${config.databasePath}`;
+  try {
+    const url = new URL(config.databaseUrl);
+    return `postgres ${url.host}${url.pathname}`;
+  } catch {
+    return "postgres";
+  }
+}
+
+/** Open the store the configuration asks for: PostgreSQL when DATABASE_URL is set, otherwise the SQLite file. */
+export async function openStore(config: { databasePath: string; databaseUrl?: string }): Promise<Store> {
+  // Loaded on demand, so that only the database in use has to be available.
+  if (config.databaseUrl) {
+    const { PostgresStore } = await import("./store-postgres.ts");
+    return PostgresStore.open(config.databaseUrl);
+  }
+  const { SqliteStore } = await import("./store-sqlite.ts");
+  return new SqliteStore(config.databasePath);
+}
