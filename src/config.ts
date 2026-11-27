@@ -27,6 +27,8 @@ export interface Config {
     targetPort: number;
     executionRoleArn?: string;
     egressNetworkConnectors: string[];
+    /** Start MicroVMs with shell access (the SHELL_INGRESS connector), for debugging from the Lambda console. */
+    shellIngress: boolean;
   };
   access: {
     /** Cloudflare Access team domain, e.g. your-team.cloudflareaccess.com. */
@@ -79,6 +81,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean),
+      shellIngress: optional(env.AWS_SHELL_INGRESS) === "true",
     },
     access: {
       teamDomain: optional(env.CF_ACCESS_TEAM_DOMAIN),

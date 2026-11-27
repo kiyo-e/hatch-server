@@ -76,7 +76,7 @@ test/emulator/run-in-docker.sh                          # macOS or Linux, needs 
 test/emulator/with-emulator.sh npm run test:emulator    # Linux with aws-emulator installed
 ```
 
-The suite covers boot on first request, relaying to the guest, re-issuing a token the MicroVM no longer accepts, resuming a suspended MicroVM (with and without an expired token), the cold-start page, replacing a MicroVM terminated behind `hatch`'s back, re-registration, and destroy including an image deletion AWS refuses at first. WebSockets are not covered (the emulator's guest has no WebSocket support). The CI workflow has a job for this suite.
+The suite covers boot on first request, relaying to the guest, re-issuing a token the MicroVM no longer accepts, resuming a suspended MicroVM (with and without an expired token), the cold-start page, replacing a MicroVM terminated behind `hatch`'s back, re-registration, shell access being granted when `AWS_SHELL_INGRESS` is on, and destroy including an image deletion AWS refuses at first. WebSockets are not covered (the emulator's guest has no WebSocket support). The CI workflow has a job for this suite.
 
 To point a running `hatch` at the emulator yourself, set `AWS_ENDPOINT_URL` (see Configuration) together with the emulator's credential files and `NODE_EXTRA_CA_CERTS`, as [`test/emulator/with-emulator.sh`](test/emulator/with-emulator.sh) does.
 
@@ -157,11 +157,35 @@ All settings are environment variables (`.env` locally, the container environmen
 | `AWS_ENDPOINT_URL` | No | — | Send AWS API calls to this URL instead of AWS, e.g. a local AWS Emulator (`AWS_ENDPOINT_URL_LAMBDA` takes precedence). Never set this in production |
 | `AWS_MICROVM_EXECUTION_ROLE_ARN` | No | — | IAM execution role ARN passed to `RunMicrovm` |
 | `AWS_EGRESS_NETWORK_CONNECTORS` | No | — | Comma-separated Egress Network Connector ARNs |
+| `AWS_SHELL_INGRESS` | No | `false` | Set to `true` to start MicroVMs with shell access (see [Shell Access to a MicroVM](#shell-access-to-a-microvm)) |
 | `CF_ACCESS_TEAM_DOMAIN` | For Access | — | Cloudflare Access team domain (e.g. `your-team.cloudflareaccess.com`) |
 | `CF_ACCESS_ADMIN_AUD` | For `/admin` | — | Access Application AUD protecting `<API_HOSTNAME>/admin` (fails closed with `503` if unset) |
 | `CF_ACCESS_AUD` | No | — | Access Application AUD protecting preview subdomains (requires `CF_ACCESS_TEAM_DOMAIN`; previews are open when unset) |
 
 AWS credentials are resolved by the standard AWS provider chain (instance or task role, `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`, shared config and SSO).
+
+## Shell Access to a MicroVM
+
+A debugging aid for running commands inside a running preview (`bin/rails console` and the like), built on the shell access of AWS Lambda MicroVMs.
+
+1. Set `AWS_SHELL_INGRESS=true` for `hatch` and restart it.
+2. Restart the MicroVM. Shell access can only be attached when a MicroVM starts, so MicroVMs that were already running stay closed: register the image again (re-run CI), or wait for the rotation that happens every 7 hours 45 minutes.
+3. Look up `microvmId` in `GET /api/envs/<envId>/status`, select that MicroVM in the Lambda console and choose **Connect**. From the CLI, issue a token with `aws lambda-microvms create-microvm-shell-auth-token --microvm-identifier <microvmId> --expiration-in-minutes 30`.
+4. Inside the shell, enter the application container:
+
+   ```bash
+   ctr task ls
+   ctr task exec -t --exec-id shell <task id> /bin/sh
+   ```
+
+Things to know:
+
+- Whoever connects needs `lambda:CreateMicrovmShellAuthToken` on their own IAM identity. `hatch` issues no shell tokens, so its role does not need that action.
+- The setting changes `RunMicrovm` for every environment. If previews stop booting after you turn it on and the `hatch` log shows `RunMicrovm failed (403)`, add `lambda:PassNetworkConnector` to the `hatch` role. Whether naming an AWS-managed connector needs that action is not documented by AWS and has not been verified on real AWS.
+- When enabled, `hatch` passes both the `HTTP_INGRESS` and the `SHELL_INGRESS` Network Connector to `RunMicrovm`, because naming any connector replaces the default (`HTTP_INGRESS` alone).
+- A MicroVM is suspended after 5 minutes without requests to its endpoint. The AWS documentation does not say whether an open shell keeps it running; if your session drops, keep the preview open in a browser.
+- AWS advises against attaching `SHELL_INGRESS` to production MicroVMs. Leave it off if you use `hatch` for anything other than previews.
+- Attaching the connectors and issuing a token are covered by the AWS Emulator tests. Opening a shell on real AWS has not been verified yet.
 
 ## Management API
 

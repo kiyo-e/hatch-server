@@ -76,7 +76,7 @@ test/emulator/run-in-docker.sh                          # macOS / Linux（Docker
 test/emulator/with-emulator.sh npm run test:emulator    # aws-emulator を入れた Linux
 ```
 
-確認するのは、初回アクセスでの起動、ゲストへの中継、MicroVM が受け付けなくなったトークンの再発行、サスペンドした MicroVM の復帰（トークンが失効している場合を含む）、コールドスタート画面、`hatch` の知らないところで終了した MicroVM の作り直し、再登録、そして AWS が最初はイメージ削除を拒否する場合を含む破棄です。WebSocket は対象外です（エミュレーターのゲストが対応していません）。CI のワークフローにも、このテスト用のジョブを入れてあります。
+確認するのは、初回アクセスでの起動、ゲストへの中継、MicroVM が受け付けなくなったトークンの再発行、サスペンドした MicroVM の復帰（トークンが失効している場合を含む）、コールドスタート画面、`hatch` の知らないところで終了した MicroVM の作り直し、再登録、`AWS_SHELL_INGRESS` を有効にしたときのシェル接続の許可、そして AWS が最初はイメージ削除を拒否する場合を含む破棄です。WebSocket は対象外です（エミュレーターのゲストが対応していません）。CI のワークフローにも、このテスト用のジョブを入れてあります。
 
 起動中の `hatch` を自分でエミュレーターに向けるときは、`AWS_ENDPOINT_URL`（設定リファレンスを参照）に加えて、エミュレーターの認証情報ファイルと `NODE_EXTRA_CA_CERTS` を設定します。[`test/emulator/with-emulator.sh`](test/emulator/with-emulator.sh) がその手順です。
 
@@ -157,11 +157,35 @@ docker compose up -d
 | `AWS_ENDPOINT_URL` | No | — | AWS の API 呼び出しを AWS ではなくこの URL に送る（ローカルの AWS Emulator など。`AWS_ENDPOINT_URL_LAMBDA` があればそちらを優先）。本番では設定しないこと |
 | `AWS_MICROVM_EXECUTION_ROLE_ARN` | No | — | `RunMicrovm` に渡す IAM 実行ロールの ARN |
 | `AWS_EGRESS_NETWORK_CONNECTORS` | No | — | Egress Network Connector の ARN（カンマ区切り） |
+| `AWS_SHELL_INGRESS` | No | `false` | `true` にすると、MicroVM をシェル接続つきで起動する（[MicroVM のシェルに入る](#microvm-のシェルに入る)を参照） |
 | `CF_ACCESS_TEAM_DOMAIN` | Access 利用時 | — | Cloudflare Access のチームドメイン（例: `your-team.cloudflareaccess.com`） |
 | `CF_ACCESS_ADMIN_AUD` | `/admin` 利用時 | — | `<API_HOSTNAME>/admin` を保護する Access アプリケーションの AUD（未設定なら `503` で閉じる） |
 | `CF_ACCESS_AUD` | No | — | プレビューのサブドメインを保護する Access アプリケーションの AUD（`CF_ACCESS_TEAM_DOMAIN` が必要。未設定ならプレビューは誰でも開ける） |
 
 AWS の認証情報は、AWS 標準の認証チェーン（インスタンスロールやタスクロール、`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`、共有設定ファイルや SSO）から取得します。
+
+## MicroVM のシェルに入る
+
+動いているプレビューの中でコマンドを実行したいとき（`bin/rails console` など）に使う、デバッグ用の機能です。AWS Lambda MicroVMs の shell access を使います。
+
+1. `hatch` に `AWS_SHELL_INGRESS=true` を設定して、起動し直します。
+2. 対象の MicroVM を起動し直します。シェル接続は MicroVM の起動時にしか付けられないため、設定の前から動いている MicroVM には入れません。イメージを登録し直す（CI を再実行する）か、7 時間 45 分ごとの入れ替えを待ちます。
+3. `GET /api/envs/<envId>/status` の `microvmId` を調べ、Lambda のコンソールでその MicroVM を選んで「Connect」を押します。CLI から入る場合は、`aws lambda-microvms create-microvm-shell-auth-token --microvm-identifier <microvmId> --expiration-in-minutes 30` でトークンを発行します。
+4. シェルの中で、アプリのコンテナに入ります。
+
+   ```bash
+   ctr task ls
+   ctr task exec -t --exec-id shell <タスクの ID> /bin/sh
+   ```
+
+注意点は次のとおりです。
+
+- 接続する人の IAM に `lambda:CreateMicrovmShellAuthToken` が必要です。`hatch` はトークンを発行しないので、`hatch` のロールにこの権限は要りません。
+- この設定は、すべての環境の `RunMicrovm` を変えます。有効にしたあとでプレビューが起動しなくなり、`hatch` のログに `RunMicrovm failed (403)` が出る場合は、`hatch` のロールに `lambda:PassNetworkConnector` を足してください。AWS 管理の connector を指定するのにこの権限が要るかは、AWS のドキュメントに書かれておらず、実際の AWS でも確かめていません。
+- 有効にすると、`hatch` は `RunMicrovm` に `HTTP_INGRESS` と `SHELL_INGRESS` の 2 つの Network Connector を指定します。connector を 1 つでも指定すると、既定（`HTTP_INGRESS` だけ）が置き換わるためです。
+- MicroVM は、endpoint へのリクエストが 5 分間なければサスペンドします。シェルを開いているだけで動き続けるかは、AWS のドキュメントに書かれていません。途中で切れる場合は、プレビューをブラウザで開いたままにしてください。
+- AWS は、本番の MicroVM に `SHELL_INGRESS` を付けないよう案内しています。プレビュー以外の用途で `hatch` を使っている場合は、有効にしないでください。
+- connector の指定とトークンの発行までは、AWS Emulator を使ったテストで確かめています。実際の AWS でシェルに入るところは、まだ確かめていません。
 
 ## 管理 API
 

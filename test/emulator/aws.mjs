@@ -102,6 +102,22 @@ export async function microvmState(microvmId) {
   return (await (await ok("GetMicrovm", response)).json()).state;
 }
 
+/** A MicroVM as AWS describes it. */
+export async function getMicrovm(microvmId) {
+  return (await ok("GetMicrovm", await microvmApi("GET", `/microvms/${encodeURIComponent(microvmId)}`))).json();
+}
+
+/**
+ * Ask AWS for a token to open a shell in a MicroVM, as the Lambda console's "Connect" does.
+ * Resolves with the HTTP status and the parsed answer, since AWS refuses MicroVMs without shell access.
+ */
+export async function requestShellToken(microvmId, expirationInMinutes = 5) {
+  const response = await microvmApi("POST", `/microvms/${encodeURIComponent(microvmId)}/shell-auth-token`, {
+    expirationInMinutes,
+  });
+  return { status: response.status, body: await response.json().catch(() => ({})) };
+}
+
 /** Terminate a MicroVM without telling hatch, and wait until it is gone. */
 export async function terminateBehindHatch(microvmId) {
   await ok("TerminateMicrovm", await microvmApi("DELETE", `/microvms/${encodeURIComponent(microvmId)}`));

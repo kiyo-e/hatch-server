@@ -66,6 +66,18 @@ test("passes a UUID clientToken on each RunMicrovm call", async () => {
   assert.match(clientToken, /^[0-9a-f-]{36}$/);
 });
 
+test("starts MicroVMs with shell access only when it is switched on", async () => {
+  const off = setup();
+  await off.env.register("img-v1");
+  await off.request("/");
+  assert.equal(off.aws.runParams[0].shellIngress, undefined);
+
+  const on = setup({ shellIngress: true });
+  await on.env.register("img-v1");
+  await on.request("/");
+  assert.equal(on.aws.runParams[0].shellIngress, true);
+});
+
 test("normalizes scheme-less endpoint hostnames to https://", () => {
   assert.equal(normalizeEndpointUrl("abc.lambda-microvm.us-east-1.on.aws"), "https://abc.lambda-microvm.us-east-1.on.aws");
   assert.equal(normalizeEndpointUrl("https://abc.example/"), "https://abc.example/");

@@ -22,6 +22,8 @@ export interface RunMicroVmParams {
   maximumDurationInSeconds?: number;
   executionRoleArn?: string;
   egressNetworkConnectors?: string[];
+  /** Also accept interactive shell connections, next to the HTTP endpoint. Fixed for the MicroVM's lifetime. */
+  shellIngress?: boolean;
   clientToken?: string;
 }
 
@@ -58,6 +60,11 @@ export interface AwsCredentials {
 }
 
 export type AwsCredentialProvider = () => Promise<AwsCredentials>;
+
+/** ARN of a network connector that AWS itself provides in every Region (HTTP_INGRESS, SHELL_INGRESS, ...). */
+export function managedNetworkConnectorArn(region: string, name: string): string {
+  return `arn:aws:lambda:${region}:aws:network-connector:aws-network-connector:${name}`;
+}
 
 /**
  * Normalize RunMicrovm `endpoint` to a URL (AWS docs describe an HTTPS URL, while examples show bare hostnames).
@@ -130,6 +137,13 @@ export class AwsMicroVmClient implements MicroVmClient {
     }
     if (params.egressNetworkConnectors && params.egressNetworkConnectors.length > 0) {
       body.egressNetworkConnectors = params.egressNetworkConnectors;
+    }
+    if (params.shellIngress) {
+      // Naming any ingress connector replaces the default (HTTP_INGRESS alone), so both are listed.
+      body.ingressNetworkConnectors = [
+        managedNetworkConnectorArn(this.region, "HTTP_INGRESS"),
+        managedNetworkConnectorArn(this.region, "SHELL_INGRESS"),
+      ];
     }
     if (params.clientToken) {
       body.clientToken = params.clientToken;

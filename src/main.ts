@@ -15,6 +15,7 @@ const environments = new Environments(store, new AwsMicroVmClient(config.aws), {
   zombieTtlMs: config.zombieTtlMs,
   executionRoleArn: config.aws.executionRoleArn,
   egressNetworkConnectors: config.aws.egressNetworkConnectors,
+  shellIngress: config.aws.shellIngress,
 });
 const server = createServer({ config, environments, access: new AccessVerifier(config.access) });
 
@@ -42,6 +43,9 @@ server.listen(config.port, config.host, () => {
   );
   if (config.aws.endpointUrl) {
     console.warn(`[hatch] AWS API calls go to ${config.aws.endpointUrl}, not to AWS`);
+  }
+  if (config.aws.shellIngress) {
+    console.warn("[hatch] AWS_SHELL_INGRESS is on: MicroVMs started from now on accept shell connections");
   }
   if (!config.access.previewAud) {
     console.warn("[hatch] CF_ACCESS_AUD is not set: preview environments are not protected by Cloudflare Access");

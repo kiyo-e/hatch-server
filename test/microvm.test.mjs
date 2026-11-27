@@ -81,6 +81,21 @@ test("RunMicrovm: signs a POST /microvms with the idle policy and only the optio
   );
 });
 
+test("RunMicrovm: shell access names the HTTP and the shell ingress connector of the Region", async (t) => {
+  const w = setup(t, () => Response.json({ microvmId: "mvm-1", endpoint: "abc.lambda-microvm.ap-northeast-1.on.aws", state: "PENDING" }));
+
+  // Naming SHELL_INGRESS alone would replace the default, HTTP_INGRESS.
+  await w.client.runMicroVm({ ...RUN_PARAMS, shellIngress: true });
+  assert.deepEqual(w.requests[0].body.ingressNetworkConnectors, [
+    "arn:aws:lambda:ap-northeast-1:aws:network-connector:aws-network-connector:HTTP_INGRESS",
+    "arn:aws:lambda:ap-northeast-1:aws:network-connector:aws-network-connector:SHELL_INGRESS",
+  ]);
+
+  // Left to the AWS default otherwise.
+  await w.client.runMicroVm({ ...RUN_PARAMS, shellIngress: false });
+  assert.equal("ingressNetworkConnectors" in w.requests[1].body, false);
+});
+
 test("RunMicrovm: reports failures and incomplete responses", async (t) => {
   let response = () => new Response("ServiceQuotaExceededException", { status: 402 });
   const w = setup(t, () => response());

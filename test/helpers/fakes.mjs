@@ -11,6 +11,8 @@ export function createFakeAws() {
   let seq = 0;
   const aws = {
     calls: [],
+    /** Full parameters of every RunMicrovm call. */
+    runParams: [],
     terminated: [],
     runGate: null,
     runError: null,
@@ -30,6 +32,7 @@ export function createFakeAws() {
     },
     async runMicroVm(params) {
       aws.calls.push(["run", params.imageIdentifier, params.clientToken]);
+      aws.runParams.push(params);
       const id = `mvm-${++seq}`;
       if (aws.runGate) await aws.runGate;
       if (aws.runError) throw aws.runError;

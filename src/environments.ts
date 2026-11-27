@@ -146,6 +146,7 @@ export interface EnvironmentOptions {
   zombieTtlMs: number;
   executionRoleArn?: string;
   egressNetworkConnectors?: string[];
+  shellIngress?: boolean;
   terminationWaitTimeoutMs?: number;
   terminationPollIntervalMs?: number;
   bootWaitTimeoutMs?: number;
@@ -523,6 +524,7 @@ export class PreviewEnvironment {
       maximumDurationInSeconds: MAX_VM_DURATION_SECONDS,
       executionRoleArn: this.options.executionRoleArn,
       egressNetworkConnectors: this.options.egressNetworkConnectors,
+      shellIngress: this.options.shellIngress,
       // Idempotency token prevents duplicate MicroVMs when the HTTP client retries 5xx/429.
       clientToken: randomUUID(),
     });

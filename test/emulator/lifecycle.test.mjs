@@ -12,10 +12,12 @@ import {
   buildGuestImage,
   expireShortLivedTokens,
   getImage,
+  getMicrovm,
   issueToken,
   listMicrovmIds,
   microvmEndpoint,
   microvmState,
+  requestShellToken,
   suspendBehindHatch,
   terminateBehindHatch,
   waitForState,
@@ -37,57 +39,73 @@ const API = "api.preview.example.com";
 const CI = { "X-CI-Secret": "emulator-test", "Content-Type": "application/json" };
 const run = `hatch-${Date.now().toString(36)}`;
 
-const config = loadConfig({
-  ...process.env,
-  API_HOSTNAME: API,
-  PREVIEW_BASE_DOMAIN: "preview.example.com",
-  CI_WEBHOOK_SECRET: "emulator-test",
-});
-const store = new Store(":memory:");
-const environments = new Environments(store, new AwsMicroVmClient(config.aws), {
-  targetPort: config.aws.targetPort,
-  coldStartLoadingPage: true,
-  zombieTtlMs: config.zombieTtlMs,
-  terminationPollIntervalMs: 250,
-  bootPollIntervalMs: 100,
-});
-const server = createServer({ config, environments, access: new AccessVerifier(config.access) });
-let port;
+/** A complete hatch server on its own port, configured like `main.ts` does plus `env`. */
+function createHatch(env = {}) {
+  const config = loadConfig({
+    ...process.env,
+    API_HOSTNAME: API,
+    PREVIEW_BASE_DOMAIN: "preview.example.com",
+    CI_WEBHOOK_SECRET: "emulator-test",
+    ...env,
+  });
+  const store = new Store(":memory:");
+  const environments = new Environments(store, new AwsMicroVmClient(config.aws), {
+    targetPort: config.aws.targetPort,
+    coldStartLoadingPage: true,
+    zombieTtlMs: config.zombieTtlMs,
+    shellIngress: config.aws.shellIngress,
+    terminationPollIntervalMs: 250,
+    bootPollIntervalMs: 100,
+  });
+  const server = createServer({ config, environments, access: new AccessVerifier(config.access) });
+
+  /** One request to this hatch server with an explicit Host header. */
+  function request(host, path, { method = "GET", headers = {}, body } = {}) {
+    return new Promise((resolve, reject) => {
+      const options = { host: "127.0.0.1", port: server.address().port, method, path, agent: false, headers: { Host: host, ...headers } };
+      const req = http.request(options, (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString();
+          let json;
+          try {
+            json = JSON.parse(text);
+          } catch {}
+          resolve({ status: res.statusCode, headers: res.headers, text, json });
+        });
+      });
+      req.on("error", reject);
+      req.end(body);
+    });
+  }
+  const api = (method, path, body) => request(API, path, { method, headers: CI, body: body && JSON.stringify(body) });
+
+  return {
+    environments,
+    request,
+    api,
+    preview: (envId, path, options) =>
+      request(`${envId}.preview.example.com`, path, { headers: { Accept: "application/json" }, ...options }),
+    hatchStatus: async (envId) => (await api("GET", `/api/envs/${envId}/status`)).json,
+    listen: () => new Promise((resolve) => server.listen(0, "127.0.0.1", resolve)),
+    async close() {
+      await environments.settled();
+      await shutdownServer(server, 0);
+      store.close();
+    },
+  };
+}
+
+const hatch = createHatch();
+const { environments, request, api, preview, hatchStatus } = hatch;
 let imageArn;
 
 test.before(async () => {
   imageArn = await buildGuestImage(run);
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  port = server.address().port;
+  await hatch.listen();
 });
-test.after(async () => {
-  await environments.settled();
-  await shutdownServer(server, 0);
-  store.close();
-});
-
-/** One request to the hatch server with an explicit Host header. */
-function request(host, path, { method = "GET", headers = {}, body } = {}) {
-  return new Promise((resolve, reject) => {
-    const req = http.request({ host: "127.0.0.1", port, method, path, agent: false, headers: { Host: host, ...headers } }, (res) => {
-      const chunks = [];
-      res.on("data", (chunk) => chunks.push(chunk));
-      res.on("end", () => {
-        const text = Buffer.concat(chunks).toString();
-        let json;
-        try {
-          json = JSON.parse(text);
-        } catch {}
-        resolve({ status: res.statusCode, headers: res.headers, text, json });
-      });
-    });
-    req.on("error", reject);
-    req.end(body);
-  });
-}
-const preview = (envId, path, options) => request(`${envId}.preview.example.com`, path, { headers: { Accept: "application/json" }, ...options });
-const api = (method, path, body) => request(API, path, { method, headers: CI, body: body && JSON.stringify(body) });
-const hatchStatus = async (envId) => (await api("GET", `/api/envs/${envId}/status`)).json;
+test.after(() => hatch.close());
 
 test("register, then the first request boots a MicroVM and reaches the guest", async () => {
   assert.equal((await preview("pr-1", "/")).status, 404);
@@ -233,6 +251,44 @@ test("registering again terminates the old MicroVM and the next request boots a 
   assert.equal(fresh.status, 200, fresh.text);
   assert.equal(fresh.json.hits, 1);
   assert.notEqual((await hatchStatus("pr-1")).microvmId, old);
+});
+
+test("with AWS_SHELL_INGRESS on, new MicroVMs accept shell connections next to HTTP", async (t) => {
+  const connectors = async (microvmId) =>
+    (await getMicrovm(microvmId)).ingressNetworkConnectors.map((arn) => arn.split(":").at(-1)).sort();
+
+  // Without the setting hatch names no ingress connector: AWS attaches HTTP alone and refuses a shell.
+  const plain = (await hatchStatus("pr-2")).microvmId;
+  assert.deepEqual(await connectors(plain), ["HTTP_INGRESS"]);
+  const refused = await requestShellToken(plain);
+  assert.equal(refused.status, 400, JSON.stringify(refused.body));
+  assert.match(JSON.stringify(refused.body), /SHELL_INGRESS/);
+
+  // A second hatch server with the setting on, and an image of its own.
+  const shellHatch = createHatch({ AWS_SHELL_INGRESS: "true" });
+  await shellHatch.listen();
+  t.after(() => shellHatch.close());
+  const shellImage = await buildGuestImage(`${run}-shell`);
+  assert.equal((await shellHatch.api("POST", "/api/envs/pr-3/register", { imageIdentifier: shellImage })).status, 200);
+
+  // The preview is still reached over HTTP.
+  const served = await shellHatch.preview("pr-3", "/with-shell");
+  assert.equal(served.status, 200, served.text);
+  assert.equal(served.json.url, "/with-shell");
+
+  const microvmId = (await shellHatch.hatchStatus("pr-3")).microvmId;
+  assert.deepEqual(await connectors(microvmId), ["HTTP_INGRESS", "SHELL_INGRESS"]);
+  const granted = await requestShellToken(microvmId);
+  assert.equal(granted.status, 200, JSON.stringify(granted.body));
+  const tokenValues = Object.values(granted.body.authToken);
+  assert.ok(tokenValues.length > 0 && tokenValues.every((value) => value.length > 0), JSON.stringify(granted.body));
+
+  // Suspending and resuming keeps both: the connectors are fixed when the MicroVM starts.
+  await suspendBehindHatch(microvmId);
+  assert.equal((await shellHatch.preview("pr-3", "/after-suspend")).json.hits, 2);
+  assert.deepEqual(await connectors(microvmId), ["HTTP_INGRESS", "SHELL_INGRESS"]);
+
+  assert.equal((await shellHatch.api("DELETE", "/api/envs/pr-3/destroy")).status, 200);
 });
 
 test("destroy terminates the MicroVM and deletes the image; what AWS refuses is retried", async (t) => {

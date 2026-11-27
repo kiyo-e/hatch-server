@@ -311,6 +311,9 @@ test("config: requires the essential variables and applies defaults", () => {
   assert.equal(config.coldStartLoadingPage, true);
   assert.deepEqual(config.aws.egressNetworkConnectors, ["a", "b"]);
   assert.equal(config.aws.endpointUrl, undefined);
+  assert.equal(config.aws.shellIngress, false);
+  assert.equal(createWorld({ env: { AWS_SHELL_INGRESS: " true " } }).config.aws.shellIngress, true);
+  assert.equal(createWorld({ env: { AWS_SHELL_INGRESS: "1" } }).config.aws.shellIngress, false);
 
   // Same variables as the AWS SDKs: the service-specific one wins, and a trailing slash is dropped.
   const env = (extra) => createWorld({ env: extra }).config.aws.endpointUrl;
