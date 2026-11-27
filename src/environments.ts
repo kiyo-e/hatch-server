@@ -180,8 +180,18 @@ export class PreviewEnvironment {
   private readonly aws: MicroVmClient;
   private readonly options: EnvironmentOptions;
 
-  private bootPromise: Promise<ActiveVm> | null = null;
-  private lastBootFailureAt: number | null = null;
+  /** The boot in flight, and the registration (generation) it boots for. */
+  private boot: { generation: string; promise: Promise<ActiveVm> } | null = null;
+  /** Boots that have not finished yet, including ones a newer registration has made stale. */
+  private bootsInFlight = 0;
+  private lastBootFailure: { generation: string; at: number } | null = null;
+  /**
+   * Counts every boot started and every MicroVM recorded or forgotten by this object. A row that
+   * was being read from the store across such a change may already be out of date.
+   */
+  private vmRevision = 0;
+  /** Requests currently inside serve(). */
+  private serving = 0;
   private cachedToken: { microvmId: string; token: string; expiresAt: number } | null = null;
   private tokenPromise: { microvmId: string; promise: Promise<string> } | null = null;
   private lastForcedTokenRefresh: { microvmId: string; at: number } | null = null;
@@ -234,8 +244,10 @@ export class PreviewEnvironment {
       throw new ImageDeletedDuringCleanupError(imageIdentifier);
     }
 
+    // Nothing in memory has to be reset here: boots and their backoff are tied to the generation
+    // they were started for, and tokens to their MicroVM.
     const now = Date.now();
-    const { previousMicrovmId } = this.store.registerEnv({
+    const { previousMicrovmId } = await this.store.registerEnv({
       envId: this.envId,
       imageIdentifier,
       imageVersion,
@@ -244,7 +256,6 @@ export class PreviewEnvironment {
       now,
       cleanupRetryAt: now + CLEANUP_RETRY_DELAY_MS,
     });
-    this.resetRuntimeState();
 
     if (previousMicrovmId) {
       await this.processCleanups({ microvmIds: [previousMicrovmId], imageIdentifiers: [] });
@@ -260,8 +271,7 @@ export class PreviewEnvironment {
   }
 
   private async destroyLocked(): Promise<void> {
-    this.store.destroyEnv(this.envId, Date.now() + CLEANUP_RETRY_DELAY_MS);
-    this.resetRuntimeState();
+    await this.store.destroyEnv(this.envId, Date.now() + CLEANUP_RETRY_DELAY_MS);
 
     const remaining = await this.processCleanups();
     if (remaining) {
@@ -276,7 +286,7 @@ export class PreviewEnvironment {
   async sweep(now = Date.now()): Promise<PendingCleanup | null> {
     return this.exclusive(async () => {
       // Evaluated inside the queue so a registration queued ahead of this sweep is respected.
-      const env = this.store.getEnv(this.envId);
+      const env = await this.store.getEnv(this.envId);
       if (env && env.zombieAt <= now) {
         try {
           await this.destroyLocked();
@@ -290,9 +300,8 @@ export class PreviewEnvironment {
     });
   }
 
-  status(): EnvStatus {
-    const env = this.store.getEnv(this.envId);
-    const cleanups = this.store.listCleanups(this.envId);
+  async status(): Promise<EnvStatus> {
+    const [env, cleanups] = await Promise.all([this.store.getEnv(this.envId), this.store.listCleanups(this.envId)]);
     const cleanup =
       cleanups.length > 0
         ? {
@@ -313,7 +322,7 @@ export class PreviewEnvironment {
       imageIdentifier: env.imageIdentifier,
       imageVersion: env.imageVersion,
       microvmId: env.microvmId,
-      booting: this.bootPromise !== null,
+      booting: this.boot?.generation === env.generation,
       registeredAt: iso(env.registeredAt),
       updatedAt: iso(env.updatedAt),
       createdAt: iso(env.vmCreatedAt),
@@ -326,7 +335,8 @@ export class PreviewEnvironment {
   /** True when nothing is in flight, so the in-memory object can be dropped. */
   get idle(): boolean {
     return (
-      this.bootPromise === null &&
+      this.serving === 0 &&
+      this.bootsInFlight === 0 &&
       this.tokenPromise === null &&
       this.exclusivePending === 0 &&
       this.background.size === 0
@@ -348,18 +358,31 @@ export class PreviewEnvironment {
     request: ServeRequest,
     forward: (target: UpstreamTarget) => Promise<T>
   ): Promise<ServeOutcome<T>> {
-    const env = this.store.getEnv(this.envId);
+    this.serving++;
+    try {
+      return await this.serveRequest(request, forward);
+    } finally {
+      this.serving--;
+    }
+  }
+
+  private async serveRequest<T extends UpstreamResult>(
+    request: ServeRequest,
+    forward: (target: UpstreamTarget) => Promise<T>
+  ): Promise<ServeOutcome<T>> {
+    const env = await this.currentEnv();
     if (!env) {
       return { kind: "not-registered" };
     }
 
+    // From here to the boot decision nothing is awaited, so `env` is still current when it is used.
     if (!activeVm(env) && this.options.coldStartLoadingPage && request.browserNavigation) {
-      const backoffSeconds = this.bootBackoffRemainingSeconds();
+      const backoffSeconds = this.bootBackoffRemainingSeconds(env.generation);
       if (backoffSeconds > 0) {
         return { kind: "unavailable", retryAfterSeconds: backoffSeconds };
       }
       this.runInBackground(
-        this.ensureRunningMicroVm().then(
+        this.ensureRunningMicroVm(env).then(
           () => {},
           (err) => {
             if (err instanceof StaleBootError || err instanceof NotRegisteredError) return;
@@ -371,7 +394,7 @@ export class PreviewEnvironment {
     }
 
     try {
-      return { kind: "upstream", result: await this.forwardWithRecovery(request, forward) };
+      return { kind: "upstream", result: await this.forwardWithRecovery(request, forward, env) };
     } catch (err) {
       if (err instanceof NotRegisteredError) {
         return { kind: "not-registered" };
@@ -388,10 +411,11 @@ export class PreviewEnvironment {
 
   private async forwardWithRecovery<T extends UpstreamResult>(
     request: ServeRequest,
-    forward: (target: UpstreamTarget) => Promise<T>
+    forward: (target: UpstreamTarget) => Promise<T>,
+    env: EnvRecord
   ): Promise<T> {
     const port = this.options.targetPort;
-    const vm = await this.ensureRunningMicroVm();
+    const vm = await this.ensureRunningMicroVm(env);
     let token = await this.getValidToken(vm.microvmId);
 
     // A request that cannot be replayed gets exactly one attempt, whatever comes back.
@@ -423,7 +447,7 @@ export class PreviewEnvironment {
       const vmState = await this.checkVmState(vm.microvmId);
       if (vmState === "TERMINATED" || vmState === "TERMINATING" || vmState === "NOT_FOUND") {
         result?.discard();
-        this.invalidateVm(vm.microvmId);
+        await this.invalidateVm(vm.microvmId);
         const freshVm = await this.ensureRunningMicroVm();
         const freshToken = await this.getValidToken(freshVm.microvmId);
         return forward({ endpointUrl: freshVm.endpointUrl, token: freshToken, port });
@@ -436,9 +460,30 @@ export class PreviewEnvironment {
     return result;
   }
 
-  private async ensureRunningMicroVm(): Promise<ActiveVm> {
+  /**
+   * The environment's row, read again whenever this object started a boot or recorded or forgot a
+   * MicroVM while the store was being read. What it resolves with is therefore current at the moment
+   * the caller continues, and stays so for as long as the caller does not await anything.
+   *
+   * The store is asynchronous, so without this a request could act on a row from before a boot
+   * finished and boot a second MicroVM, which would then replace the first one and leave it running.
+   */
+  private async currentEnv(): Promise<EnvRecord | undefined> {
+    for (;;) {
+      const revision = this.vmRevision;
+      const env = await this.store.getEnv(this.envId);
+      if (this.vmRevision === revision) return env;
+    }
+  }
+
+  /**
+   * The MicroVM to send requests to, booting one if there is none.
+   * `current` is a row the caller has just received from currentEnv() without awaiting anything since.
+   */
+  private async ensureRunningMicroVm(current?: EnvRecord): Promise<ActiveVm> {
     for (let attempt = 1; ; attempt++) {
-      const env = this.store.getEnv(this.envId);
+      const env = current ?? (await this.currentEnv());
+      current = undefined;
       if (!env) {
         throw new NotRegisteredError();
       }
@@ -460,58 +505,60 @@ export class PreviewEnvironment {
   }
 
   private startOrJoinBoot(env: EnvRecord): Promise<ActiveVm> {
-    if (!this.bootPromise) {
-      const backoffSeconds = this.bootBackoffRemainingSeconds();
-      if (backoffSeconds > 0) {
-        return Promise.reject(new BootBackoffError(backoffSeconds));
-      }
-
-      const boot: Promise<ActiveVm> = this.provisionNewMicroVm(env)
-        .then(
-          (vm) => {
-            if (this.bootPromise === boot) this.lastBootFailureAt = null;
-            return vm;
-          },
-          (err: unknown) => {
-            if (this.bootPromise === boot && !(err instanceof StaleBootError)) {
-              this.lastBootFailureAt = Date.now();
-            }
-            throw err;
-          }
-        )
-        .finally(() => {
-          if (this.bootPromise === boot) {
-            this.bootPromise = null;
-          }
-        });
-      this.bootPromise = boot;
+    // Only a boot for this very registration is joined. One for an earlier registration is stale:
+    // it discards its MicroVM when it finishes, and is simply no longer waited for.
+    const { generation } = env;
+    if (this.boot?.generation === generation) {
+      return this.boot.promise;
     }
-    return this.bootPromise;
+
+    const backoffSeconds = this.bootBackoffRemainingSeconds(generation);
+    if (backoffSeconds > 0) {
+      return Promise.reject(new BootBackoffError(backoffSeconds));
+    }
+
+    this.vmRevision++;
+    this.bootsInFlight++;
+    const promise: Promise<ActiveVm> = this.provisionNewMicroVm(env)
+      .then(
+        (vm) => {
+          if (this.lastBootFailure?.generation === generation) this.lastBootFailure = null;
+          return vm;
+        },
+        (err: unknown) => {
+          if (this.boot?.promise === promise && !(err instanceof StaleBootError)) {
+            this.lastBootFailure = { generation, at: Date.now() };
+          }
+          throw err;
+        }
+      )
+      .finally(() => {
+        this.bootsInFlight--;
+        if (this.boot?.promise === promise) {
+          this.boot = null;
+        }
+      });
+    this.boot = { generation, promise };
+    return promise;
   }
 
-  private bootBackoffRemainingSeconds(): number {
-    if (this.lastBootFailureAt === null) return 0;
-    const remainingMs = this.lastBootFailureAt + BOOT_FAILURE_BACKOFF_MS - Date.now();
+  /** Seconds until booting may be tried again after a failed boot of this registration. */
+  private bootBackoffRemainingSeconds(generation: string): number {
+    if (this.lastBootFailure?.generation !== generation) return 0;
+    const remainingMs = this.lastBootFailure.at + BOOT_FAILURE_BACKOFF_MS - Date.now();
     return remainingMs > 0 ? Math.ceil(remainingMs / 1000) : 0;
-  }
-
-  private resetRuntimeState(): void {
-    this.cachedToken = null;
-    this.tokenPromise = null;
-    this.bootPromise = null;
-    this.lastBootFailureAt = null;
-    this.lastForcedTokenRefresh = null;
-    this.vmStateCheck = null;
   }
 
   private async provisionNewMicroVm(env: EnvRecord): Promise<ActiveVm> {
     if (env.microvmId) {
       // The recorded MicroVM is past its lifetime; if it cannot be terminated now, the sweep retries.
       const expired = env.microvmId;
-      await this.aws.terminateMicroVm(expired).catch((err) => {
+      try {
+        await this.aws.terminateMicroVm(expired);
+      } catch (err) {
         console.error(`[env ${this.envId}] TerminateMicrovm(${expired}) failed:`, err);
-        this.store.enqueueCleanup(this.envId, "microvm", expired, Date.now() + CLEANUP_RETRY_DELAY_MS);
-      });
+        await this.store.enqueueCleanup(this.envId, "microvm", expired, Date.now() + CLEANUP_RETRY_DELAY_MS);
+      }
     }
     this.cachedToken = null;
 
@@ -540,30 +587,50 @@ export class PreviewEnvironment {
         await this.waitUntilRunning(vm.microvmId);
       } catch (err) {
         // It never came up: make sure it does not keep running (and billing) unnoticed.
-        this.store.enqueueCleanup(this.envId, "microvm", vm.microvmId, Date.now() + CLEANUP_RETRY_DELAY_MS);
-        this.runInBackground(
-          this.exclusive(() => this.processCleanups({ microvmIds: [vm.microvmId], imageIdentifiers: [] })).then(
-            () => {},
-            (cleanupErr) => console.error(`[env ${this.envId}] failed MicroVM cleanup failed:`, cleanupErr)
-          )
-        );
+        await this.discardMicroVm(vm.microvmId);
         throw err;
       }
     }
 
+    let recorded: boolean;
+    try {
+      recorded = await this.store.setVm(this.envId, env.generation, vm);
+    } catch (err) {
+      // It runs, but nothing says so: without this it would never be terminated.
+      await this.discardMicroVm(vm.microvmId);
+      throw err;
+    }
     // The environment was re-registered or destroyed while RunMicrovm was in flight: this VM runs
-    // the wrong image (or none should run at all), so queue it for termination and report the boot stale.
-    if (!this.store.setVm(this.envId, env.generation, vm)) {
-      this.store.enqueueCleanup(this.envId, "microvm", vm.microvmId, Date.now() + CLEANUP_RETRY_DELAY_MS);
-      this.runInBackground(
-        this.exclusive(() => this.processCleanups({ microvmIds: [vm.microvmId], imageIdentifiers: [] })).then(
-          () => {},
-          (err) => console.error(`[env ${this.envId}] stale MicroVM cleanup failed:`, err)
-        )
-      );
+    // the wrong image (or none should run at all), so get rid of it and report the boot stale.
+    if (!recorded) {
+      await this.discardMicroVm(vm.microvmId);
       throw new StaleBootError();
     }
+    this.vmRevision++;
     return vm;
+  }
+
+  /**
+   * Get rid of a MicroVM that no environment row points at: queue it for termination and process
+   * the queue in the background. Never rejects.
+   */
+  private async discardMicroVm(microvmId: string): Promise<void> {
+    try {
+      await this.store.enqueueCleanup(this.envId, "microvm", microvmId, Date.now() + CLEANUP_RETRY_DELAY_MS);
+    } catch (err) {
+      // The store is failing, so the MicroVM cannot even be queued: terminate it right away.
+      console.error(`[env ${this.envId}] could not queue MicroVM ${microvmId} for termination:`, err);
+      await this.aws.terminateMicroVm(microvmId).catch((terminateErr) => {
+        console.error(`[env ${this.envId}] TerminateMicrovm(${microvmId}) failed; it is still running:`, terminateErr);
+      });
+      return;
+    }
+    this.runInBackground(
+      this.exclusive(() => this.processCleanups({ microvmIds: [microvmId], imageIdentifiers: [] })).then(
+        () => {},
+        (err) => console.error(`[env ${this.envId}] cleanup of discarded MicroVM ${microvmId} failed:`, err)
+      )
+    );
   }
 
   /** Poll GetMicrovm until a freshly started MicroVM accepts requests. */
@@ -584,10 +651,11 @@ export class PreviewEnvironment {
     }
   }
 
-  private invalidateVm(deadMicrovmId: string): void {
+  private async invalidateVm(deadMicrovmId: string): Promise<void> {
     if (this.cachedToken?.microvmId === deadMicrovmId) this.cachedToken = null;
     if (this.tokenPromise?.microvmId === deadMicrovmId) this.tokenPromise = null;
-    this.store.clearVm(this.envId, deadMicrovmId);
+    await this.store.clearVm(this.envId, deadMicrovmId);
+    this.vmRevision++;
   }
 
   private checkVmState(microvmId: string): Promise<MicroVmLifecycleState> {
@@ -686,7 +754,7 @@ export class PreviewEnvironment {
    * Returns the targets that are still pending, or null when nothing is left.
    */
   private async processCleanups(only?: PendingCleanup): Promise<PendingCleanup | null> {
-    const queued = this.store.listCleanups(this.envId);
+    const queued = await this.store.listCleanups(this.envId);
     const microvmIds = queued
       .filter((c) => c.kind === "microvm" && (!only || only.microvmIds.includes(c.resourceId)))
       .map((c) => c.resourceId);
@@ -698,11 +766,11 @@ export class PreviewEnvironment {
     for (const id of microvmIds) {
       try {
         await this.aws.terminateMicroVm(id);
-        this.store.removeCleanup(this.envId, "microvm", id);
+        await this.store.removeCleanup(this.envId, "microvm", id);
         terminated.push(id);
       } catch (err) {
         console.error(`[env ${this.envId}] TerminateMicrovm(${id}) failed:`, err);
-        this.store.setCleanupRetryAt(this.envId, "microvm", id, Date.now() + CLEANUP_RETRY_DELAY_MS);
+        await this.store.setCleanupRetryAt(this.envId, "microvm", id, Date.now() + CLEANUP_RETRY_DELAY_MS);
       }
     }
 
@@ -710,26 +778,27 @@ export class PreviewEnvironment {
       await this.waitForTermination(terminated);
     }
     for (const id of imageIdentifiers) {
-      // A registration waiting in the queue will cancel this deletion when it runs.
-      if (this.registrationIntents.has(id)) continue;
-      if (this.store.getEnv(this.envId)?.imageIdentifier === id) {
-        this.store.removeCleanup(this.envId, "image", id);
+      if ((await this.store.getEnv(this.envId))?.imageIdentifier === id) {
+        await this.store.removeCleanup(this.envId, "image", id);
         continue;
       }
+      // A registration waiting in the queue will cancel this deletion when it runs. Checked in the
+      // same step that starts the deletion: register() either sees the deletion or is seen here.
+      if (this.registrationIntents.has(id)) continue;
       const promise = this.aws.deleteMicroVmImage(id);
       this.imageDeletionInFlight = { imageIdentifier: id, promise };
       try {
         await promise;
-        this.store.removeCleanup(this.envId, "image", id);
+        await this.store.removeCleanup(this.envId, "image", id);
       } catch (err) {
         console.error(`[env ${this.envId}] DeleteMicrovmImage(${id}) failed:`, err);
-        this.store.setCleanupRetryAt(this.envId, "image", id, Date.now() + CLEANUP_RETRY_DELAY_MS);
+        await this.store.setCleanupRetryAt(this.envId, "image", id, Date.now() + CLEANUP_RETRY_DELAY_MS);
       } finally {
         if (this.imageDeletionInFlight?.promise === promise) this.imageDeletionInFlight = null;
       }
     }
 
-    const remaining = this.store.listCleanups(this.envId);
+    const remaining = await this.store.listCleanups(this.envId);
     const pending: PendingCleanup = {
       microvmIds: remaining.filter((c) => c.kind === "microvm").map((c) => c.resourceId),
       imageIdentifiers: remaining
@@ -784,8 +853,9 @@ export class Environments {
   }
 
   /** True when the environment is registered or still has resources to clean up. */
-  private known(envId: string): boolean {
-    return this.store.getEnv(envId) !== undefined || this.store.listCleanups(envId).length > 0;
+  private async known(envId: string): Promise<boolean> {
+    const [env, cleanups] = await Promise.all([this.store.getEnv(envId), this.store.listCleanups(envId)]);
+    return env !== undefined || cleanups.length > 0;
   }
 
   register(envId: string, imageIdentifier: string, imageVersion?: string): Promise<void> {
@@ -796,7 +866,7 @@ export class Environments {
     return this.env(envId).destroy();
   }
 
-  status(envId: string): EnvStatus {
+  status(envId: string): Promise<EnvStatus> {
     // Unknown ids are answered without keeping an object around for them.
     const env =
       this.active.get(envId) ?? new PreviewEnvironment(envId, this.store, this.aws, this.options);
@@ -804,20 +874,21 @@ export class Environments {
   }
 
   /** Registered environments (most recently registered first), then those still being destroyed. */
-  list(): EnvStatus[] {
-    return [
-      ...this.store.listEnvs().map((env) => this.status(env.envId)),
-      ...this.store.destroyingEnvIds().map((envId) => this.status(envId)),
-    ];
+  async list(): Promise<EnvStatus[]> {
+    const [envs, destroying] = await Promise.all([this.store.listEnvs(), this.store.destroyingEnvIds()]);
+    // The two lists are read separately, so an environment destroyed in between is in both.
+    const envIds = [...new Set([...envs.map((env) => env.envId), ...destroying])];
+    return Promise.all(envIds.map((envId) => this.status(envId)));
   }
 
-  serve<T extends UpstreamResult>(
+  async serve<T extends UpstreamResult>(
     envId: string,
     request: ServeRequest,
     forward: (target: UpstreamTarget) => Promise<T>
   ): Promise<ServeOutcome<T>> {
-    if (!this.active.has(envId) && !this.store.getEnv(envId)) {
-      return Promise.resolve({ kind: "not-registered" });
+    // Unknown ids are answered without keeping an object around for them.
+    if (!this.active.has(envId) && !(await this.store.getEnv(envId))) {
+      return { kind: "not-registered" };
     }
     return this.env(envId).serve(request, forward);
   }
@@ -828,7 +899,7 @@ export class Environments {
    */
   async sweep(now = Date.now()): Promise<void> {
     await Promise.all(
-      this.store.dueEnvIds(now).map(async (envId) => {
+      (await this.store.dueEnvIds(now)).map(async (envId) => {
         try {
           const remaining = await this.env(envId).sweep(now);
           if (remaining) {
@@ -840,8 +911,10 @@ export class Environments {
       })
     );
 
-    for (const [envId, env] of this.active) {
-      if (env.idle && !this.known(envId)) {
+    for (const [envId, env] of [...this.active]) {
+      if (!env.idle || (await this.known(envId))) continue;
+      // Checked again: a request or a registration may have arrived while the store was being read.
+      if (env.idle && this.active.get(envId) === env) {
         this.active.delete(envId);
       }
     }

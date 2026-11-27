@@ -7,7 +7,7 @@ import { previewUrl } from "../src/admin.ts";
 import { createApiApp } from "../src/api.ts";
 import { loadConfig } from "../src/config.ts";
 import { Environments } from "../src/environments.ts";
-import { Store } from "../src/store.ts";
+import { SqliteStore } from "../src/store-sqlite.ts";
 
 const jwks = installJwksEndpoint();
 const key = await makeKey("k1");
@@ -24,7 +24,7 @@ function createWorld({ apiHostname = "api.preview.example.com", previewBaseDomai
     CI_WEBHOOK_SECRET: SECRET,
     ...env,
   });
-  const store = new Store(":memory:");
+  const store = new SqliteStore(":memory:");
   const aws = createFakeAws();
   const environments = new Environments(store, aws, { ...ENV_OPTIONS, terminationPollIntervalMs: 1 });
   const app = createApiApp({ config, environments, access: new AccessVerifier(config.access) });
@@ -61,13 +61,13 @@ test("register: accepts imageIdentifier/imageId and rejects empty, oversized or 
     imageIdentifier: "img-a",
   });
   assert.equal((await w.api("/api/envs/pr-2/register", json({ imageId: "img-b", imageVersion: "3" }))).status, 200);
-  assert.equal(w.store.getEnv("pr-2").imageIdentifier, "img-b");
-  assert.equal(w.store.getEnv("pr-2").imageVersion, "3");
+  assert.equal((await w.store.getEnv("pr-2")).imageIdentifier, "img-b");
+  assert.equal((await w.store.getEnv("pr-2")).imageVersion, "3");
 
   for (const body of [{}, { imageIdentifier: "" }, { imageIdentifier: "x".repeat(257) }, { imageIdentifier: 42 }, { imageIdentifier: "img", imageVersion: 3 }]) {
     assert.equal((await w.api("/api/envs/pr-3/register", json(body))).status, 400, JSON.stringify(body));
   }
-  assert.equal(w.store.getEnv("pr-3"), undefined);
+  assert.equal((await w.store.getEnv("pr-3")), undefined);
 });
 
 test("accepts only valid DNS labels as envId and only known actions", async () => {
@@ -109,7 +109,7 @@ test("destroy: terminates the MicroVM, deletes the image and is idempotent", asy
   assert.deepEqual([res.status, await res.json()], [200, { ok: true, envId: "pr-1" }]);
   assert.deepEqual(w.aws.terminated, ["mvm-1"]);
   assert.ok(w.aws.calls.some(([k, id]) => k === "deleteImage" && id === "img-a"));
-  assert.equal(w.store.getEnv("pr-1"), undefined);
+  assert.equal((await w.store.getEnv("pr-1")), undefined);
 
   assert.equal((await w.api("/api/envs/pr-1/destroy", { method: "DELETE" })).status, 200);
 });
@@ -131,7 +131,7 @@ test("destroy: returns 502 with the leftovers when cleanup is incomplete", async
 test("register: returns 409 when the image is deleted by an in-flight cleanup", async (t) => {
   const w = createWorld();
   t.mock.method(console, "error", () => {});
-  w.store.enqueueCleanup("pr-1", "image", "img-a", Date.now());
+  await w.store.enqueueCleanup("pr-1", "image", "img-a", Date.now());
   let release;
   w.aws.deleteImageGate = new Promise((r) => (release = r));
 
@@ -219,7 +219,7 @@ test("Admin UI: detail page shows pending cleanup and escapes HTML values", asyn
   const w = createWorld({ apiHostname: "api.localhost", previewBaseDomain: "localhost" });
   t.mock.method(console, "error", () => {});
   await w.environments.register("pr-1", '<script>alert("x")</script>');
-  w.store.enqueueCleanup("pr-1", "microvm", "mvm-<b>old</b>", Date.now() + 60_000);
+  await w.store.enqueueCleanup("pr-1", "microvm", "mvm-<b>old</b>", Date.now() + 60_000);
 
   const page = await (await w.request("/admin/envs/pr-1")).text();
   assert.match(page, /&lt;script&gt;alert\(&quot;x&quot;\)&lt;\/script&gt;/);
@@ -251,12 +251,12 @@ test("Admin UI: destroy accepts the browser's https origin, rejects other origin
   assert.equal((await post("https://evil.example.com")).status, 403);
   assert.equal((await post("http://api.preview.example.com")).status, 403);
   assert.equal((await post("https://pr-9.preview.example.com")).status, 403);
-  assert.equal(w.environments.status("pr-1").registered, true);
+  assert.equal((await w.environments.status("pr-1")).registered, true);
 
   const res = await post("https://api.preview.example.com");
   assert.equal(res.status, 303);
   assert.equal(res.headers.get("Location"), `/admin?notice=${encodeURIComponent("Destroyed pr-1")}`);
-  assert.equal(w.environments.status("pr-1").registered, false);
+  assert.equal((await w.environments.status("pr-1")).registered, false);
   assert.ok(w.aws.calls.some(([k, id]) => k === "deleteImage" && id === "img-a"));
 });
 

@@ -65,6 +65,28 @@ export function createFakeAws() {
   return aws;
 }
 
+/**
+ * Hold back the answer of one upcoming call of a store method. The call itself still reads or takes
+ * effect at the moment it is made, the way a database server answers a query whose reply then
+ * arrives late; only its promise waits until `release()`. `skip` lets that many calls through first.
+ */
+export function holdNext(store, method, { skip = 0 } = {}) {
+  const original = store[method];
+  const reached = deferred();
+  const gate = deferred();
+  store[method] = function (...args) {
+    if (skip-- > 0) return original.apply(this, args);
+    store[method] = original;
+    const result = original.apply(this, args);
+    reached.resolve();
+    return result.then(async (value) => {
+      await gate.promise;
+      return value;
+    });
+  };
+  return { reached: reached.promise, release: gate.resolve };
+}
+
 export const ENV_OPTIONS = {
   targetPort: 8080,
   coldStartLoadingPage: true,

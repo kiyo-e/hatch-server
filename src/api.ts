@@ -34,8 +34,8 @@ export function createApiApp(deps: AdminDeps): Hono {
   });
 
   /** Registered environments with their recorded state (destroyed and destroying ones are excluded). */
-  app.get("/api/envs", (c) => {
-    const envs = environments.list().flatMap((status) => {
+  app.get("/api/envs", async (c) => {
+    const envs = (await environments.list()).flatMap((status) => {
       const state = envState(status);
       if (state === "destroying") return [];
       return [
@@ -111,7 +111,7 @@ export function createApiApp(deps: AdminDeps): Hono {
     return c.json({ ok: true, envId });
   });
 
-  app.get("/api/envs/:envId/status", (c) => c.json(environments.status(c.req.param("envId"))));
+  app.get("/api/envs/:envId/status", async (c) => c.json(await environments.status(c.req.param("envId"))));
 
   app.all("/api/envs/:envId/:action", (c) => c.json({ error: "Method Not Allowed" }, 405));
   app.notFound((c) => c.json({ error: "Not Found" }, 404));

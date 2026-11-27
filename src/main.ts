@@ -3,12 +3,12 @@ import { loadConfig } from "./config.ts";
 import { Environments } from "./environments.ts";
 import { AwsMicroVmClient } from "./microvm.ts";
 import { createServer, shutdownServer } from "./server.ts";
-import { Store } from "./store.ts";
+import { SqliteStore } from "./store-sqlite.ts";
 
 const SHUTDOWN_GRACE_MS = 10_000;
 
 const config = loadConfig();
-const store = new Store(config.databasePath);
+const store = new SqliteStore(config.databasePath);
 const environments = new Environments(store, new AwsMicroVmClient(config.aws), {
   targetPort: config.aws.targetPort,
   coldStartLoadingPage: config.coldStartLoadingPage,
@@ -61,7 +61,7 @@ async function shutdown(signal: string): Promise<void> {
 
   await shutdownServer(server, SHUTDOWN_GRACE_MS);
   await environments.settled();
-  store.close();
+  await store.close();
   process.exit(0);
 }
 process.on("SIGTERM", () => void shutdown("SIGTERM"));

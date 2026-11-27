@@ -10,7 +10,7 @@ import { loadConfig } from "../src/config.ts";
 import { Environments } from "../src/environments.ts";
 import { extractPreviewEnvId } from "../src/preview.ts";
 import { createServer, shutdownServer } from "../src/server.ts";
-import { Store } from "../src/store.ts";
+import { SqliteStore } from "../src/store-sqlite.ts";
 
 // End-to-end over real sockets: client -> hatch server -> local stand-in for a MicroVM.
 
@@ -86,7 +86,7 @@ async function createWorld({ env = {}, upstreamHandler } = {}) {
     CI_WEBHOOK_SECRET: "s3cret",
     ...env,
   });
-  const store = new Store(":memory:");
+  const store = new SqliteStore(":memory:");
   const aws = createFakeAws();
   aws.endpointFor = () => `http://127.0.0.1:${upstreamPort}`;
   const environments = new Environments(store, aws, {
@@ -549,7 +549,7 @@ test("Admin UI: destroy over the real listener accepts the browser's https origi
   assert.equal(cross.status, 403);
   const same = await w.fetch(API, "/admin/envs/pr-1/destroy", { method: "POST", headers: { ...headers, Origin: `https://${API}` } });
   assert.equal(same.status, 303);
-  assert.equal(w.environments.status("pr-1").registered, false);
+  assert.equal((await w.environments.status("pr-1")).registered, false);
 });
 
 // --- Failure isolation: one broken connection must never take down the server that serves every preview ---

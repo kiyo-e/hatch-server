@@ -204,14 +204,14 @@ export function createAdminApp({ config, environments, access }: AdminDeps): Hon
   // TLS ends in front of this server, so compare against the origin the browser used, not http://.
   app.use("*", csrf({ origin: (origin, c) => origin === publicOrigin(c.req.url) }));
 
-  app.get("/", (c) => {
-    return c.html(listPage(environments.list(), c.req.url, config, c.req.query("notice")));
+  app.get("/", async (c) => {
+    return c.html(listPage(await environments.list(), c.req.url, config, c.req.query("notice")));
   });
 
-  app.get("/envs/:envId", (c) => {
+  app.get("/envs/:envId", async (c) => {
     const envId = c.req.param("envId");
     if (!ENV_ID_REGEX.test(envId)) return c.notFound();
-    const status = environments.status(envId);
+    const status = await environments.status(envId);
     if (!status.registered && !status.cleanupPending) {
       return c.redirect(`/admin?notice=${encodeURIComponent(`${envId} is not registered`)}`, 303);
     }

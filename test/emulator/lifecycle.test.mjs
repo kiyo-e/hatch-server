@@ -6,7 +6,7 @@ import { loadConfig } from "../../src/config.ts";
 import { CLEANUP_RETRY_DELAY_MS, Environments } from "../../src/environments.ts";
 import { AwsMicroVmClient } from "../../src/microvm.ts";
 import { createServer, shutdownServer } from "../../src/server.ts";
-import { Store } from "../../src/store.ts";
+import { SqliteStore } from "../../src/store-sqlite.ts";
 import {
   ENDPOINT,
   buildGuestImage,
@@ -48,7 +48,7 @@ function createHatch(env = {}) {
     CI_WEBHOOK_SECRET: "emulator-test",
     ...env,
   });
-  const store = new Store(":memory:");
+  const store = new SqliteStore(":memory:");
   const environments = new Environments(store, new AwsMicroVmClient(config.aws), {
     targetPort: config.aws.targetPort,
     coldStartLoadingPage: true,
@@ -92,7 +92,7 @@ function createHatch(env = {}) {
     async close() {
       await environments.settled();
       await shutdownServer(server, 0);
-      store.close();
+      await store.close();
     },
   };
 }
