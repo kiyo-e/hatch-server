@@ -116,7 +116,7 @@ async function startWithEnv(overrides) {
   await stopChild(child);
   const env = { ...process.env };
   for (const [key, value] of Object.entries(overrides)) {
-    if (typeof value === "string") {
+    if (typeof value === "string" && !key.includes("\0") && !value.includes("\0")) {
       env[key] = value;
     }
   }
@@ -130,14 +130,38 @@ async function startWithEnv(overrides) {
   await waitForReady(proc, appHost, appPort, readyTimeoutMs);
 }
 
+const RUNTIME_PREFIX = "/aws/lambda-microvms/runtime/v1";
+const NOOP_HOOKS = new Set(["/ready", "/resume", "/suspend", "/terminate", "/validate"]);
+
+function extractEnvOverrides(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return {};
+  let payload = body;
+  // AWS Lambda MicroVMs wraps the RunMicrovm string payload as { microvmId, runHookPayload }.
+  if ("runHookPayload" in body) {
+    if (body.runHookPayload == null || body.runHookPayload === "") {
+      return {};
+    }
+    if (typeof body.runHookPayload !== "string") {
+      throw new SyntaxError("runHookPayload must be a string");
+    }
+    const trimmed = body.runHookPayload.trim();
+    payload = trimmed ? JSON.parse(trimmed) : {};
+  }
+  if (payload && typeof payload === "object" && !Array.isArray(payload) && payload.env && typeof payload.env === "object" && !Array.isArray(payload.env)) {
+    return payload.env;
+  }
+  return {};
+}
+
 const server = http.createServer(async (req, res) => {
-  const path = (req.url || "/").split("?")[0];
-  if (path === "/ready") {
+  const rawPath = (req.url || "/").split("?")[0];
+  const hookPath = rawPath.startsWith(`${RUNTIME_PREFIX}/`) ? rawPath.slice(RUNTIME_PREFIX.length) : rawPath;
+  if (NOOP_HOOKS.has(hookPath)) {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: true }));
     return;
   }
-  if (path !== "/run") {
+  if (hookPath !== "/run") {
     res.writeHead(404, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: "Not Found" }));
     return;
@@ -148,18 +172,15 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  let body;
+  let envVars;
   try {
-    body = await readJsonBody(req);
+    const body = await readJsonBody(req);
+    envVars = extractEnvOverrides(body);
   } catch {
     res.writeHead(400, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: "Invalid JSON body" }));
     return;
   }
-
-  const envVars = body && typeof body === "object" && !Array.isArray(body) && body.env && typeof body.env === "object" && !Array.isArray(body.env)
-    ? body.env
-    : {};
 
   const run = starting.then(() => startWithEnv(envVars));
   starting = run.catch(() => {});

@@ -8,8 +8,11 @@ export interface LogEvent {
   logStreamName?: string;
 }
 
+/** Look back 14 days by default (`FilterLogEvents` requires `startTime >= 2024-01-01` when `startFromHead` is `false`). */
+export const RECENT_LOGS_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+
 export interface LogsClient {
-  fetchRecentLogs(params: { logGroup: string; microvmId?: string; limit?: number }): Promise<LogEvent[]>;
+  fetchRecentLogs(params: { logGroup: string; microvmId?: string; limit?: number; startTime?: number }): Promise<LogEvent[]>;
 }
 
 /** Extract the image name from a MicroVM image ARN or bare identifier. */
@@ -80,11 +83,19 @@ export class CloudWatchLogsClient implements LogsClient {
     return this.signer.client.fetch(`${this.endpointUrl}/`, init);
   }
 
-  async fetchRecentLogs(params: { logGroup: string; microvmId?: string; limit?: number }): Promise<LogEvent[]> {
+  async fetchRecentLogs(params: {
+    logGroup: string;
+    microvmId?: string;
+    limit?: number;
+    startTime?: number;
+  }): Promise<LogEvent[]> {
     const limit = Math.min(500, Math.max(1, Math.floor(params.limit ?? 200)));
+    const startTime = params.startTime ?? Date.now() - RECENT_LOGS_WINDOW_MS;
     const body: Record<string, unknown> = {
       logGroupName: params.logGroup,
       interleaved: true,
+      startFromHead: false,
+      startTime,
       limit,
     };
     if (params.microvmId) {
@@ -111,6 +122,7 @@ export class CloudWatchLogsClient implements LogsClient {
     const data = (await res.json()) as {
       events?: Array<{ timestamp?: number; message?: string; logStreamName?: string }>;
     };
+    // startFromHead: false returns newest events first; reverse so logs read top-to-bottom chronologically.
     return (data.events ?? [])
       .filter((event): event is { timestamp: number; message: string; logStreamName?: string } => {
         return typeof event.timestamp === "number" && typeof event.message === "string";
@@ -119,6 +131,7 @@ export class CloudWatchLogsClient implements LogsClient {
         timestamp: event.timestamp,
         message: event.message,
         ...(event.logStreamName !== undefined ? { logStreamName: event.logStreamName } : {}),
-      }));
+      }))
+      .reverse();
   }
 }

@@ -32,11 +32,12 @@ test("log group and console URL helpers format image ARNs, prefixes, and stream 
 
 test("CloudWatchLogsClient: signs FilterLogEvents, filters by microvmId, and maps ResourceNotFoundException to []", async (t) => {
   const requests = [];
+  // AWS returns newest events first when startFromHead is false
   let respond = () =>
     Response.json({
       events: [
-        { timestamp: 1700000000000, message: "booting", logStreamName: "mvm-1/stdout" },
         { timestamp: 1700000001000, message: "ready" },
+        { timestamp: 1700000000000, message: "booting", logStreamName: "mvm-1/stdout" },
       ],
     });
 
@@ -60,6 +61,7 @@ test("CloudWatchLogsClient: signs FilterLogEvents, filters by microvmId, and map
     logGroup: "/aws/lambda-microvms/preview-pr-1",
     microvmId: "mvm-1",
     limit: 50,
+    startTime: 1750000000000,
   });
   assert.deepEqual(events, [
     { timestamp: 1700000000000, message: "booting", logStreamName: "mvm-1/stdout" },
@@ -77,6 +79,8 @@ test("CloudWatchLogsClient: signs FilterLogEvents, filters by microvmId, and map
   assert.deepEqual(requests[0].body, {
     logGroupName: "/aws/lambda-microvms/preview-pr-1",
     interleaved: true,
+    startFromHead: false,
+    startTime: 1750000000000,
     limit: 50,
     logStreamNamePrefix: "mvm-1",
   });
@@ -88,6 +92,8 @@ test("CloudWatchLogsClient: signs FilterLogEvents, filters by microvmId, and map
     );
   assert.deepEqual(await client.fetchRecentLogs({ logGroup: "/aws/lambda-microvms/missing", limit: 999 }), []);
   assert.equal(requests[1].body.limit, 500);
+  assert.equal(requests[1].body.startFromHead, false);
+  assert.ok(requests[1].body.startTime >= Date.UTC(2024, 0, 1));
   assert.equal("logStreamNamePrefix" in requests[1].body, false);
 
   respond = () => new Response("AccessDeniedException", { status: 403 });

@@ -80,18 +80,35 @@ process.on("SIGTERM", () => srv.close(() => process.exit(0)));
     });
   });
 
-  // 1. Initial POST /run starts child with env vars
-  const res1 = await fetch(`http://127.0.0.1:${hookPort}/run`, {
+  // 0. Lifecycle readiness/suspend hooks on AWS runtime path return 200
+  const readyRes = await fetch(`http://127.0.0.1:${hookPort}/aws/lambda-microvms/runtime/v1/ready`, {
+    method: "POST",
+  });
+  assert.equal(readyRes.status, 200);
+
+  // 1. AWS Lambda MicroVMs POST /aws/lambda-microvms/runtime/v1/run with { microvmId, runHookPayload }
+  const res1 = await fetch(`http://127.0.0.1:${hookPort}/aws/lambda-microvms/runtime/v1/run`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ env: { FEATURE_X: "on", HATCH_ENV_ID: "pr-1" } }),
+    body: JSON.stringify({
+      microvmId: "mvm-123",
+      runHookPayload: JSON.stringify({ env: { FEATURE_X: "on", HATCH_ENV_ID: "pr-1" } }),
+    }),
   });
   assert.equal(res1.status, 200);
   const body1 = await (await fetch(`http://127.0.0.1:${appPort}/`)).json();
   assert.equal(body1.FEATURE_X, "on");
   assert.equal(body1.HATCH_ENV_ID, "pr-1");
 
-  // 2. Second POST /run restarts child with updated env vars
+  // Malformed runHookPayload returns 400 without killing running child
+  const badRes = await fetch(`http://127.0.0.1:${hookPort}/aws/lambda-microvms/runtime/v1/run`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ microvmId: "mvm-123", runHookPayload: "{not-json" }),
+  });
+  assert.equal(badRes.status, 400);
+
+  // 2. Second POST (also supporting shorthand /run) restarts child with updated env vars
   const res2 = await fetch(`http://127.0.0.1:${hookPort}/run`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

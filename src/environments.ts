@@ -292,6 +292,9 @@ export class PreviewEnvironment {
       if (!ENV_VAR_KEY_REGEX.test(key)) {
         throw new ConfigValidationError(`Invalid config variable key: ${key}`);
       }
+      if (configVars[key].includes("\0")) {
+        throw new ConfigValidationError(`Config variable ${key} must not contain NUL bytes`);
+      }
     }
     const payload = buildRunHookPayload(this.envId, configVars, this.options.previewBaseDomain);
     const byteLength = Buffer.byteLength(payload, "utf8");

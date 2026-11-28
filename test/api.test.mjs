@@ -360,6 +360,7 @@ test("register: validates metadata and config, trims metadata, and exposes them 
     { imageIdentifier: "img", config: [] },
     { imageIdentifier: "img", config: { "1BAD": "x" } },
     { imageIdentifier: "img", config: { GOOD: 42 } },
+    { imageIdentifier: "img", config: { NUL_BYTE: "a\u0000b" } },
     { imageIdentifier: "img", config: { BIG: "x".repeat(4097) } },
   ]) {
     assert.equal((await w.api("/api/envs/pr-bad/register", json(body))).status, 400, JSON.stringify(body));
@@ -450,6 +451,7 @@ test("config API: GET and PATCH validate, merge, unset, enforce limits, and term
     { vars: "bad" },
     { vars: { "bad-key": "1" } },
     { vars: { OK: 123 } },
+    { vars: { NUL_BYTE: "a\u0000b" } },
     { vars: { TOO_LONG: "x".repeat(4097) } },
     { vars: { BIG: "x".repeat(4096) } },
     { vars: Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`K_${i}`, "1"])) },

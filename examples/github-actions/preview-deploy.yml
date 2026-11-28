@@ -52,10 +52,37 @@ jobs:
       DB_NAME: preview_pr_${{ github.event.pull_request.number }}
       HEAD_REF: ${{ github.event.pull_request.head.ref }}
     steps:
+      # Concurrency does not guarantee ordering between deploy and close/unlabel; recheck live PR state and labels.
+      - name: Check if PR should still be deployed
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REQUIRED_LABEL: ${{ vars.PREVIEW_REQUIRED_LABEL }}
+        run: |
+          info="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,labels)"
+          state="$(jq -r '.state' <<<"$info")"
+          if [ "$state" != "OPEN" ]; then
+            echo "PR #${PR_NUMBER} is ${state}; skipping deploy."
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "$REQUIRED_LABEL" ]; then
+            has_label="$(jq -r --arg lbl "$REQUIRED_LABEL" '[.labels[].name] | index($lbl) != null' <<<"$info")"
+            if [ "$has_label" != "true" ]; then
+              echo "PR #${PR_NUMBER} no longer carries label ${REQUIRED_LABEL}; skipping deploy."
+              echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
+        if: steps.pr.outputs.should_deploy == 'true'
 
       - name: Create GitHub deployment
         id: deployment
+        if: steps.pr.outputs.should_deploy == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ github.event.pull_request.head.sha }}
@@ -71,15 +98,18 @@ jobs:
             | gh api "repos/${GITHUB_REPOSITORY}/deployments/${deployment_id}/statuses" --input - >/dev/null
 
       - uses: aws-actions/configure-aws-credentials@v4
+        if: steps.pr.outputs.should_deploy == 'true'
         with:
           role-to-assume: ${{ vars.PREVIEW_CI_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
 
       - id: ecr
+        if: steps.pr.outputs.should_deploy == 'true'
         uses: aws-actions/amazon-ecr-login@v2
 
       - name: Build and push the app image (tag = branch name)
         id: image
+        if: steps.pr.outputs.should_deploy == 'true'
         env:
           REPOSITORY: ${{ steps.ecr.outputs.registry }}/${{ vars.PREVIEW_ECR_REPOSITORY }}
         run: |
@@ -95,6 +125,7 @@ jobs:
           echo "pinned=${REPOSITORY}@${digest}" >> "$GITHUB_OUTPUT"
 
       - name: Set up the preview database (create + schema + seed)
+        if: steps.pr.outputs.should_deploy == 'true'
         env:
           DATABASE_URL_BASE: ${{ secrets.PREVIEW_DATABASE_URL_BASE }}
           SETUP_COMMAND: ${{ vars.PREVIEW_DB_SETUP_COMMAND || 'bin/rails db:prepare' }}
@@ -121,6 +152,7 @@ jobs:
 
       - name: Build the MicroVM image
         id: microvm
+        if: steps.pr.outputs.should_deploy == 'true'
         env:
           CONTAINER_IMAGE: ${{ steps.image.outputs.pinned }}
           ARTIFACT_BUCKET: ${{ vars.PREVIEW_ARTIFACT_BUCKET }}
@@ -134,6 +166,7 @@ jobs:
           .github/hatch/build-microvm-image.sh
 
       - name: Register to hatch
+        if: steps.pr.outputs.should_deploy == 'true'
         env:
           CI_WEBHOOK_SECRET: ${{ secrets.CI_WEBHOOK_SECRET }}
           API_BASE_URL: ${{ vars.HATCH_API_BASE_URL }}
@@ -166,12 +199,13 @@ jobs:
             -d "$payload"
 
       - name: Prune old MicroVM image versions
-        if: ${{ !cancelled() && steps.microvm.outputs.image_arn != '' }}
+        if: ${{ !cancelled() && steps.pr.outputs.should_deploy == 'true' && steps.microvm.outputs.image_arn != '' }}
         env:
           IMAGE_ARN: ${{ steps.microvm.outputs.image_arn }}
         run: .github/hatch/prune-microvm-image-versions.sh
 
       - name: Comment the preview URL
+        if: steps.pr.outputs.should_deploy == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           URL: https://${{ env.ENV_ID }}.${{ vars.PREVIEW_BASE_DOMAIN }}/

@@ -109,6 +109,9 @@ function parseConfigMap(
           : `Config variable ${key} must be a string`,
       };
     }
+    if (val.includes("\0")) {
+      return { ok: false, error: `Config variable ${key} must not contain NUL bytes` };
+    }
     if (val.length > MAX_RUN_HOOK_PAYLOAD_BYTES) {
       return {
         ok: false,
