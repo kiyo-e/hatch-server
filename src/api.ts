@@ -2,15 +2,122 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { verifyCiSecret } from "./access.ts";
 import { createAdminApp, ENV_ID_REGEX, previewUrl, type AdminDeps } from "./admin.ts";
-import { CleanupIncompleteError, envState, ImageDeletedDuringCleanupError } from "./environments.ts";
+import {
+  CleanupIncompleteError,
+  ConfigPayloadTooLargeError,
+  ConfigValidationError,
+  ENV_VAR_KEY_REGEX,
+  envState,
+  ImageDeletedDuringCleanupError,
+  MAX_RUN_HOOK_PAYLOAD_BYTES,
+} from "./environments.ts";
+import type { EnvMetadata } from "./store.ts";
 
-const API_ACTIONS = new Set(["register", "destroy", "status"]);
+const API_ACTIONS = new Set(["register", "destroy", "status", "restart", "config"]);
+
+const METADATA_LIMITS: Record<keyof EnvMetadata, number> = {
+  title: 256,
+  branch: 256,
+  commitSha: 64,
+  sourceUrl: 512,
+  author: 128,
+};
 
 interface RegisterImagePayload {
   /** MicroVM image ARN or ID (`imageId` is accepted as a compatibility alias). */
   imageIdentifier?: unknown;
   imageId?: unknown;
   imageVersion?: unknown;
+  metadata?: unknown;
+  config?: unknown;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseMetadata(raw: unknown): { ok: true; value: EnvMetadata | undefined } | { ok: false; error: string } {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: "metadata must be an object" };
+  }
+
+  const metadata: EnvMetadata = {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (!(key in METADATA_LIMITS)) {
+      return { ok: false, error: `Unknown metadata field: ${key}` };
+    }
+    if (typeof val !== "string") {
+      return { ok: false, error: `metadata.${key} must be a string` };
+    }
+    const trimmed = val.trim();
+    if (!trimmed) continue;
+    const maxLen = METADATA_LIMITS[key as keyof EnvMetadata];
+    if (trimmed.length > maxLen) {
+      return { ok: false, error: `metadata.${key} exceeds ${maxLen} characters` };
+    }
+    if (key === "sourceUrl") {
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        return { ok: false, error: "metadata.sourceUrl must be a valid http:// or https:// URL" };
+      }
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return { ok: false, error: "metadata.sourceUrl must use http:// or https://" };
+      }
+    }
+    metadata[key as keyof EnvMetadata] = trimmed;
+  }
+
+  return { ok: true, value: Object.keys(metadata).length > 0 ? metadata : undefined };
+}
+
+function parseConfigMap(
+  raw: unknown,
+  allowNull: false
+): { ok: true; value: Record<string, string> | undefined } | { ok: false; error: string };
+function parseConfigMap(
+  raw: unknown,
+  allowNull: true
+): { ok: true; value: Record<string, string | null> } | { ok: false; error: string };
+function parseConfigMap(
+  raw: unknown,
+  allowNull: boolean
+): { ok: true; value: Record<string, string | null> | undefined } | { ok: false; error: string } {
+  if (!allowNull && raw === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: allowNull ? "vars must be an object" : "config must be an object" };
+  }
+
+  const result: Record<string, string | null> = {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (!ENV_VAR_KEY_REGEX.test(key)) {
+      return { ok: false, error: `Invalid config variable key: ${key}` };
+    }
+    if (val === null && allowNull) {
+      result[key] = null;
+      continue;
+    }
+    if (typeof val !== "string") {
+      return {
+        ok: false,
+        error: allowNull
+          ? `Config variable ${key} must be a string or null`
+          : `Config variable ${key} must be a string`,
+      };
+    }
+    if (val.length > MAX_RUN_HOOK_PAYLOAD_BYTES) {
+      return {
+        ok: false,
+        error: `Config variable ${key} exceeds ${MAX_RUN_HOOK_PAYLOAD_BYTES} characters`,
+      };
+    }
+    result[key] = val;
+  }
+  return { ok: true, value: result };
 }
 
 /**
@@ -46,6 +153,8 @@ export function createApiApp(deps: AdminDeps): Hono {
           imageIdentifier: status.imageIdentifier,
           imageVersion: status.imageVersion,
           microvmId: status.microvmId,
+          ...(status.metadata ? { metadata: status.metadata } : {}),
+          ...(status.configKeys ? { configKeys: status.configKeys } : {}),
           registeredAt: status.registeredAt,
           updatedAt: status.updatedAt,
           createdAt: status.createdAt,
@@ -73,7 +182,7 @@ export function createApiApp(deps: AdminDeps): Hono {
     } catch {
       return c.json({ error: "Invalid JSON body" }, 400);
     }
-    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    if (!isPlainObject(payload)) {
       return c.json({ error: "JSON body must be an object" }, 400);
     }
 
@@ -86,9 +195,25 @@ export function createApiApp(deps: AdminDeps): Hono {
       return c.json({ error: "imageVersion must be a string" }, 400);
     }
 
+    const parsedMetadata = parseMetadata(payload.metadata);
+    if (!parsedMetadata.ok) {
+      return c.json({ error: parsedMetadata.error }, 400);
+    }
+
+    const parsedConfig = parseConfigMap(payload.config, false);
+    if (!parsedConfig.ok) {
+      return c.json({ error: parsedConfig.error }, 400);
+    }
+
     try {
-      await environments.register(envId, imageIdentifier, imageVersion || undefined);
+      await environments.register(envId, imageIdentifier, imageVersion || undefined, {
+        metadata: parsedMetadata.value,
+        configVars: parsedConfig.value,
+      });
     } catch (err) {
+      if (err instanceof ConfigValidationError || err instanceof ConfigPayloadTooLargeError) {
+        return c.json({ error: err.message }, 400);
+      }
       if (err instanceof ImageDeletedDuringCleanupError) {
         return c.json({ ok: false, envId, error: err.message }, 409);
       }
@@ -97,10 +222,69 @@ export function createApiApp(deps: AdminDeps): Hono {
     return c.json({ ok: true, envId, imageIdentifier });
   });
 
+  app.post("/api/envs/:envId/restart", async (c) => {
+    const envId = c.req.param("envId");
+    const restarted = await environments.restart(envId);
+    if (!restarted) {
+      return c.json({ error: "Environment is not registered" }, 404);
+    }
+    return c.json({ ok: true, envId });
+  });
+
+  app.get("/api/envs/:envId/config", async (c) => {
+    const envId = c.req.param("envId");
+    const vars = await environments.getConfig(envId);
+    if (!vars) {
+      return c.json({ error: "Environment is not registered" }, 404);
+    }
+    return c.json({ envId, vars });
+  });
+
+  app.patch("/api/envs/:envId/config", async (c) => {
+    const envId = c.req.param("envId");
+    let payload: { vars?: unknown };
+    try {
+      payload = await c.req.json<{ vars?: unknown }>();
+    } catch {
+      return c.json({ error: "Invalid JSON body" }, 400);
+    }
+    if (!isPlainObject(payload)) {
+      return c.json({ error: "JSON body must be an object" }, 400);
+    }
+
+    const parsedVars = parseConfigMap(payload.vars, true);
+    if (!parsedVars.ok) {
+      return c.json({ error: parsedVars.error }, 400);
+    }
+
+    try {
+      const updated = await environments.patchConfig(envId, parsedVars.value);
+      if (!updated) {
+        return c.json({ error: "Environment is not registered" }, 404);
+      }
+      return c.json({ ok: true, envId, vars: updated });
+    } catch (err) {
+      if (err instanceof ConfigValidationError || err instanceof ConfigPayloadTooLargeError) {
+        return c.json({ error: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
   app.delete("/api/envs/:envId/destroy", async (c) => {
     const envId = c.req.param("envId");
+    const notifyParam = c.req.query("notify");
+    let notifyWebhook: boolean | undefined;
+    if (notifyParam === "true") {
+      notifyWebhook = true;
+    } else if (notifyParam === "false") {
+      notifyWebhook = false;
+    } else if (notifyParam !== undefined) {
+      return c.json({ error: "notify query parameter must be 'true' or 'false'" }, 400);
+    }
+
     try {
-      await environments.destroy(envId);
+      await environments.destroy(envId, { reason: "api", notifyWebhook });
     } catch (err) {
       // 502 tells CI that AWS resources are still left; they are retried automatically.
       if (err instanceof CleanupIncompleteError) {

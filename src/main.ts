@@ -1,9 +1,11 @@
 import { AccessVerifier } from "./access.ts";
 import { loadConfig } from "./config.ts";
 import { Environments } from "./environments.ts";
+import { CloudWatchLogsClient } from "./logs.ts";
 import { AwsMicroVmClient } from "./microvm.ts";
 import { createServer, shutdownServer } from "./server.ts";
 import { describeStore, openStore } from "./store.ts";
+import { HttpWebhookSender } from "./webhook.ts";
 
 const SHUTDOWN_GRACE_MS = 10_000;
 
@@ -13,11 +15,14 @@ const environments = new Environments(store, new AwsMicroVmClient(config.aws), {
   targetPort: config.aws.targetPort,
   coldStartLoadingPage: config.coldStartLoadingPage,
   zombieTtlMs: config.zombieTtlMs,
+  previewBaseDomain: config.previewBaseDomain,
   executionRoleArn: config.aws.executionRoleArn,
   egressNetworkConnectors: config.aws.egressNetworkConnectors,
   shellIngress: config.aws.shellIngress,
+  webhook: config.destroyWebhook ? new HttpWebhookSender(config.destroyWebhook) : undefined,
 });
-const server = createServer({ config, environments, access: new AccessVerifier(config.access) });
+const logs = new CloudWatchLogsClient({ region: config.aws.region, endpointUrl: config.aws.logsEndpointUrl });
+const server = createServer({ config, environments, access: new AccessVerifier(config.access), logs });
 
 // Expired environments and failed cleanups are picked up from the database, so nothing is lost
 // across restarts: the first sweep after startup handles whatever became due while the server was down.

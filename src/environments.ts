@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { MicroVmClient, MicroVmLifecycleState } from "./microvm.ts";
-import type { EnvRecord, Store } from "./store.ts";
+import { applyConfigPatch, type DestroyReason, type EnvMetadata, type EnvRecord, type Store } from "./store.ts";
+import type { WebhookSender } from "./webhook.ts";
 
 // Effective TTL: 8h (28,800s) MicroVM maximum lifetime minus a 15-minute safety margin.
 export const MAX_VM_LIFETIME_MS = (8 * 60 - 15) * 60 * 1000;
@@ -27,6 +28,37 @@ export const TERMINATION_POLL_INTERVAL_MS = 2 * 1000;
 // RunMicrovm returns while the MicroVM is still PENDING; its endpoint only answers once it is RUNNING.
 export const BOOT_WAIT_TIMEOUT_MS = 60 * 1000;
 export const BOOT_POLL_INTERVAL_MS = 500;
+export const MAX_RUN_HOOK_PAYLOAD_BYTES = 4096;
+export const ENV_VAR_KEY_REGEX = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
+export const MAX_CONFIG_VARS_COUNT = 50;
+
+export function buildRunHookPayload(
+  envId: string,
+  configVars: Record<string, string>,
+  previewBaseDomain?: string
+): string {
+  return JSON.stringify({
+    env: {
+      HATCH_ENV_ID: envId,
+      ...(previewBaseDomain ? { HATCH_PREVIEW_URL: `https://${envId}.${previewBaseDomain}/` } : {}),
+      ...configVars,
+    },
+  });
+}
+
+export class ConfigValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigValidationError";
+  }
+}
+
+export class ConfigPayloadTooLargeError extends Error {
+  constructor(byteLength: number) {
+    super(`Runtime config payload (${byteLength} bytes) exceeds ${MAX_RUN_HOOK_PAYLOAD_BYTES}-byte limit.`);
+    this.name = "ConfigPayloadTooLargeError";
+  }
+}
 
 export class NotRegisteredError extends Error {
   constructor() {
@@ -57,18 +89,20 @@ export class BootBackoffError extends Error {
 export interface PendingCleanup {
   microvmIds: string[];
   imageIdentifiers: string[];
+  webhooks?: number;
 }
 
-/** Thrown when destroy leaves MicroVMs or images behind; the periodic sweep retries them. */
+/** Thrown when destroy leaves MicroVMs, images, or webhooks behind; the periodic sweep retries them. */
 export class CleanupIncompleteError extends Error {
   readonly pending: PendingCleanup;
 
   constructor(pending: PendingCleanup) {
-    super(
-      `Cleanup incomplete (microvms: ${pending.microvmIds.join(",") || "-"}, images: ${
-        pending.imageIdentifiers.join(",") || "-"
-      }); it will be retried automatically.`
-    );
+    const parts = [
+      `microvms: ${pending.microvmIds.join(",") || "-"}`,
+      `images: ${pending.imageIdentifiers.join(",") || "-"}`,
+      ...(pending.webhooks ? [`webhooks: ${pending.webhooks}`] : []),
+    ];
+    super(`Cleanup incomplete (${parts.join(", ")}); it will be retried automatically.`);
     this.name = "CleanupIncompleteError";
     this.pending = pending;
   }
@@ -91,6 +125,8 @@ export interface EnvStatus {
   imageVersion?: string;
   microvmId?: string;
   booting: boolean;
+  metadata?: EnvMetadata;
+  configKeys?: string[];
   /** First and latest registration. */
   registeredAt?: string;
   updatedAt?: string;
@@ -146,9 +182,11 @@ export interface EnvironmentOptions {
   targetPort: number;
   coldStartLoadingPage: boolean;
   zombieTtlMs: number;
+  previewBaseDomain?: string;
   executionRoleArn?: string;
   egressNetworkConnectors?: string[];
   shellIngress?: boolean;
+  webhook?: WebhookSender;
   terminationWaitTimeoutMs?: number;
   terminationPollIntervalMs?: number;
   bootWaitTimeoutMs?: number;
@@ -218,7 +256,15 @@ export class PreviewEnvironment {
    * Register a built MicroVM image. The previous MicroVM is terminated and the next request boots
    * the new image.
    */
-  async register(imageIdentifier: string, imageVersion?: string): Promise<void> {
+  async register(
+    imageIdentifier: string,
+    imageVersion?: string,
+    options?: { metadata?: EnvMetadata; configVars?: Record<string, string> }
+  ): Promise<void> {
+    if (options?.configVars && Object.keys(options.configVars).length > 0) {
+      this.assertValidConfigVars(options.configVars);
+    }
+
     const deletion =
       this.imageDeletionInFlight?.imageIdentifier === imageIdentifier
         ? this.imageDeletionInFlight.promise
@@ -226,7 +272,7 @@ export class PreviewEnvironment {
 
     this.registrationIntents.set(imageIdentifier, (this.registrationIntents.get(imageIdentifier) ?? 0) + 1);
     try {
-      return await this.exclusive(() => this.registerLocked(imageIdentifier, imageVersion, deletion));
+      return await this.exclusive(() => this.registerLocked(imageIdentifier, imageVersion, options, deletion));
     } finally {
       const count = (this.registrationIntents.get(imageIdentifier) ?? 1) - 1;
       if (count > 0) {
@@ -237,9 +283,27 @@ export class PreviewEnvironment {
     }
   }
 
+  private assertValidConfigVars(configVars: Record<string, string>): void {
+    const keys = Object.keys(configVars);
+    if (keys.length > MAX_CONFIG_VARS_COUNT) {
+      throw new ConfigValidationError(`At most ${MAX_CONFIG_VARS_COUNT} config variables are allowed.`);
+    }
+    for (const key of keys) {
+      if (!ENV_VAR_KEY_REGEX.test(key)) {
+        throw new ConfigValidationError(`Invalid config variable key: ${key}`);
+      }
+    }
+    const payload = buildRunHookPayload(this.envId, configVars, this.options.previewBaseDomain);
+    const byteLength = Buffer.byteLength(payload, "utf8");
+    if (byteLength > MAX_RUN_HOOK_PAYLOAD_BYTES) {
+      throw new ConfigPayloadTooLargeError(byteLength);
+    }
+  }
+
   private async registerLocked(
     imageIdentifier: string,
     imageVersion: string | undefined,
+    options: { metadata?: EnvMetadata; configVars?: Record<string, string> } | undefined,
     deletion: Promise<void> | null
   ): Promise<void> {
     if (deletion && (await deletion.then(() => true, () => false))) {
@@ -257,6 +321,8 @@ export class PreviewEnvironment {
       zombieAt: now + this.options.zombieTtlMs,
       now,
       cleanupRetryAt: now + CLEANUP_RETRY_DELAY_MS,
+      metadata: options?.metadata,
+      configVars: options?.configVars,
     });
 
     if (previousMicrovmId) {
@@ -265,15 +331,75 @@ export class PreviewEnvironment {
   }
 
   /**
-   * Destroy the environment: terminate its MicroVM and delete its image.
-   * Throws CleanupIncompleteError if an AWS deletion fails (the periodic sweep retries it).
+   * Terminate any running MicroVM and bump generation so the next request boots a fresh MicroVM.
+   * Returns false when the environment is not registered.
    */
-  async destroy(): Promise<void> {
-    return this.exclusive(() => this.destroyLocked());
+  async restart(): Promise<boolean> {
+    return this.exclusive(async () => {
+      const result = await this.store.resetVm(this.envId, randomUUID(), Date.now() + CLEANUP_RETRY_DELAY_MS);
+      if (!result) return false;
+      this.vmRevision++;
+      if (result.previousMicrovmId) {
+        await this.processCleanups({ microvmIds: [result.previousMicrovmId], imageIdentifiers: [] });
+      }
+      return true;
+    });
   }
 
-  private async destroyLocked(): Promise<void> {
-    await this.store.destroyEnv(this.envId, Date.now() + CLEANUP_RETRY_DELAY_MS);
+  async getConfig(): Promise<Record<string, string> | undefined> {
+    const env = await this.store.getEnv(this.envId);
+    return env ? (env.configVars ?? {}) : undefined;
+  }
+
+  async patchConfig(patch: Record<string, string | null>): Promise<Record<string, string> | undefined> {
+    for (const key of Object.keys(patch)) {
+      if (!ENV_VAR_KEY_REGEX.test(key)) {
+        throw new ConfigValidationError(`Invalid config variable key: ${key}`);
+      }
+    }
+
+    return this.exclusive(async () => {
+      const current = await this.store.getEnv(this.envId);
+      if (!current) return undefined;
+      const merged = applyConfigPatch(current.configVars, patch);
+      if (Object.keys(merged).length > 0) {
+        this.assertValidConfigVars(merged);
+      }
+
+      const now = Date.now();
+      const result = await this.store.patchConfigVars(
+        this.envId,
+        patch,
+        randomUUID(),
+        now,
+        now + CLEANUP_RETRY_DELAY_MS
+      );
+      if (!result) return undefined;
+      this.vmRevision++;
+      if (result.previousMicrovmId) {
+        await this.processCleanups({ microvmIds: [result.previousMicrovmId], imageIdentifiers: [] });
+      }
+      return result.configVars;
+    });
+  }
+
+  /**
+   * Destroy the environment: terminate its MicroVM and delete its image.
+   * Throws CleanupIncompleteError if an AWS deletion or webhook delivery fails (the periodic sweep retries it).
+   */
+  async destroy(options?: { reason?: DestroyReason; notifyWebhook?: boolean }): Promise<void> {
+    return this.exclusive(() => this.destroyLocked(options));
+  }
+
+  private async destroyLocked(options?: { reason?: DestroyReason; notifyWebhook?: boolean }): Promise<void> {
+    const reason: DestroyReason = options?.reason ?? "api";
+    const shouldNotify = Boolean(this.options.webhook) && (options?.notifyWebhook ?? reason !== "api");
+    const now = Date.now();
+    await this.store.destroyEnv(
+      this.envId,
+      now + CLEANUP_RETRY_DELAY_MS,
+      shouldNotify ? { enqueueWebhook: { reason, destroyedAt: now } } : undefined
+    );
 
     const remaining = await this.processCleanups();
     if (remaining) {
@@ -291,7 +417,7 @@ export class PreviewEnvironment {
       const env = await this.store.getEnv(this.envId);
       if (env && env.zombieAt <= now) {
         try {
-          await this.destroyLocked();
+          await this.destroyLocked({ reason: "zombie" });
           return null;
         } catch (err) {
           if (err instanceof CleanupIncompleteError) return err.pending;
@@ -304,12 +430,14 @@ export class PreviewEnvironment {
 
   async status(): Promise<EnvStatus> {
     const [env, cleanups] = await Promise.all([this.store.getEnv(this.envId), this.store.listCleanups(this.envId)]);
+    const webhookCount = cleanups.filter((c) => c.kind === "webhook").length;
     const cleanup =
       cleanups.length > 0
         ? {
             cleanupPending: {
               microvmIds: cleanups.filter((c) => c.kind === "microvm").map((c) => c.resourceId),
               imageIdentifiers: cleanups.filter((c) => c.kind === "image").map((c) => c.resourceId),
+              ...(webhookCount > 0 ? { webhooks: webhookCount } : {}),
             },
             cleanupRetryAt: iso(Math.min(...cleanups.map((c) => c.retryAt))),
           }
@@ -318,6 +446,7 @@ export class PreviewEnvironment {
     if (!env) {
       return { envId: this.envId, registered: false, booting: false, ...cleanup };
     }
+    const configKeys = env.configVars ? Object.keys(env.configVars).sort() : [];
     return {
       envId: this.envId,
       registered: true,
@@ -325,6 +454,8 @@ export class PreviewEnvironment {
       imageVersion: env.imageVersion,
       microvmId: env.microvmId,
       booting: this.boot?.generation === env.generation,
+      ...(env.metadata ? { metadata: env.metadata } : {}),
+      ...(configKeys.length > 0 ? { configKeys } : {}),
       registeredAt: iso(env.registeredAt),
       updatedAt: iso(env.updatedAt),
       createdAt: iso(env.vmCreatedAt),
@@ -575,6 +706,11 @@ export class PreviewEnvironment {
     }
     this.cachedToken = null;
 
+    const runHookPayload =
+      env.configVars && Object.keys(env.configVars).length > 0
+        ? buildRunHookPayload(this.envId, env.configVars, this.options.previewBaseDomain)
+        : undefined;
+
     const started = await this.aws.runMicroVm({
       imageIdentifier: env.imageIdentifier,
       imageVersion: env.imageVersion,
@@ -587,6 +723,7 @@ export class PreviewEnvironment {
       shellIngress: this.options.shellIngress,
       // Idempotency token prevents duplicate MicroVMs when the HTTP client retries 5xx/429.
       clientToken: randomUUID(),
+      ...(runHookPayload !== undefined ? { runHookPayload } : {}),
     });
 
     const vm: ActiveVm = {
@@ -811,14 +948,31 @@ export class PreviewEnvironment {
       }
     }
 
+    const webhookPayloads = only ? [] : queued.filter((c) => c.kind === "webhook").map((c) => c.resourceId);
+    for (const payloadJson of webhookPayloads) {
+      if (!this.options.webhook) {
+        await this.store.removeCleanup(this.envId, "webhook", payloadJson);
+        continue;
+      }
+      try {
+        await this.options.webhook.sendDestroyWebhook(payloadJson);
+        await this.store.removeCleanup(this.envId, "webhook", payloadJson);
+      } catch (err) {
+        console.error(`[env ${this.envId}] destroy webhook failed:`, err);
+        await this.store.setCleanupRetryAt(this.envId, "webhook", payloadJson, Date.now() + CLEANUP_RETRY_DELAY_MS);
+      }
+    }
+
     const remaining = await this.store.listCleanups(this.envId);
+    const webhookCount = remaining.filter((c) => c.kind === "webhook").length;
     const pending: PendingCleanup = {
       microvmIds: remaining.filter((c) => c.kind === "microvm").map((c) => c.resourceId),
       imageIdentifiers: remaining
         .filter((c) => c.kind === "image" && !this.registrationIntents.has(c.resourceId))
         .map((c) => c.resourceId),
+      ...(webhookCount > 0 ? { webhooks: webhookCount } : {}),
     };
-    return pending.microvmIds.length > 0 || pending.imageIdentifiers.length > 0 ? pending : null;
+    return pending.microvmIds.length > 0 || pending.imageIdentifiers.length > 0 || webhookCount > 0 ? pending : null;
   }
 
   private async waitForTermination(microvmIds: string[]): Promise<void> {
@@ -871,12 +1025,29 @@ export class Environments {
     return env !== undefined || cleanups.length > 0;
   }
 
-  register(envId: string, imageIdentifier: string, imageVersion?: string): Promise<void> {
-    return this.env(envId).register(imageIdentifier, imageVersion);
+  register(
+    envId: string,
+    imageIdentifier: string,
+    imageVersion?: string,
+    options?: { metadata?: EnvMetadata; configVars?: Record<string, string> }
+  ): Promise<void> {
+    return this.env(envId).register(imageIdentifier, imageVersion, options);
   }
 
-  destroy(envId: string): Promise<void> {
-    return this.env(envId).destroy();
+  restart(envId: string): Promise<boolean> {
+    return this.env(envId).restart();
+  }
+
+  getConfig(envId: string): Promise<Record<string, string> | undefined> {
+    return this.env(envId).getConfig();
+  }
+
+  patchConfig(envId: string, patch: Record<string, string | null>): Promise<Record<string, string> | undefined> {
+    return this.env(envId).patchConfig(patch);
+  }
+
+  destroy(envId: string, options?: { reason?: DestroyReason; notifyWebhook?: boolean }): Promise<void> {
+    return this.env(envId).destroy(options);
   }
 
   status(envId: string): Promise<EnvStatus> {

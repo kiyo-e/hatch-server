@@ -59,6 +59,8 @@ test("RunMicrovm: signs a POST /microvms with the idle policy and only the optio
   assert.match(req.headers.get("authorization"), /^AWS4-HMAC-SHA256 Credential=AKIAFIRST\/\d{8}\/ap-northeast-1\/lambda\/aws4_request/);
   assert.equal(req.headers.get("x-amz-security-token"), "session-1");
 
+  assert.equal("runHookPayload" in w.requests[0].body, false);
+
   await w.client.runMicroVm({
     ...RUN_PARAMS,
     imageVersion: "3",
@@ -66,6 +68,7 @@ test("RunMicrovm: signs a POST /microvms with the idle policy and only the optio
     egressNetworkConnectors: ["arn:connector"],
     clientToken: "token-1",
     maximumDurationInSeconds: 3600,
+    runHookPayload: '{"env":{"FOO":"bar"}}',
   });
   assert.deepEqual(
     { ...w.requests[1].body, idlePolicy: undefined, imageIdentifier: undefined },
@@ -75,6 +78,7 @@ test("RunMicrovm: signs a POST /microvms with the idle policy and only the optio
       egressNetworkConnectors: ["arn:connector"],
       clientToken: "token-1",
       maximumDurationInSeconds: 3600,
+      runHookPayload: '{"env":{"FOO":"bar"}}',
       idlePolicy: undefined,
       imageIdentifier: undefined,
     }

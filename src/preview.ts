@@ -2,12 +2,14 @@ import type { AccessVerifier, HeaderReader } from "./access.ts";
 import { ENV_ID_REGEX } from "./admin.ts";
 import type { Config } from "./config.ts";
 import type { Environments, UpstreamResult, UpstreamTarget } from "./environments.ts";
+import type { LogsClient } from "./logs.ts";
 import { bootFailedPage, coldStartPage, isBrowserNavigation, textPage, unavailablePage, type Page } from "./pages.ts";
 
 export interface PreviewDeps {
   config: Config;
   environments: Environments;
   access: AccessVerifier;
+  logs?: LogsClient;
 }
 
 function escapeRegExp(value: string): string {
