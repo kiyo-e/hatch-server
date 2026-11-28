@@ -41,7 +41,8 @@ flowchart LR
 - **コールドスタート用のローディング画面**: `COLD_START_LOADING_PAGE=true` のとき、起動中に届いたブラウザのページ遷移（`Accept: text/html`）には、3 秒ごとに自動で再読み込みする軽量な `503` ページを返し、その裏で MicroVM を起動します。
 - **自動の片付け**: 最後の登録から `ZOMBIE_TTL_DAYS`（既定 14 日）が過ぎた環境は、PR クローズの通知を取りこぼしていても自動で破棄します。終了や削除に失敗したリソースは記録しておき、再起動をまたいでも 10 分ごとに再試行します。
 - **Cloudflare Access の検証を内蔵**: プレビュー、WebSocket、管理画面のすべてのリクエストで Access の JWT を `hatch` 自身が検証します。Cloudflare を経由しないリクエストも拒否できます。
-- **管理画面**: `https://<API_HOSTNAME>/admin` で環境の一覧・状態・削除待ちの確認や手動破棄ができます。
+- **管理画面**: `https://<API_HOSTNAME>/admin` で環境の一覧・PR メタデータ・MicroVM の状態・CloudWatch ログ・削除待ちの確認や、MicroVM の再起動、実行時 Config Vars の変更、手動破棄ができます。
+- **実行時 Config Vars と破棄 Webhook**: MicroVM イメージを作り直さずに `runHookPayload` で環境ごとの設定値を注入でき、管理画面や放置破棄で環境を消したときは署名付き `env.destroyed` Webhook を送れます。
 - **アクセスキーではなくロールで**: AWS の認証情報は標準の認証チェーンから取得します。インスタンスロールやタスクロールを使えば、長期のアクセスキーを保存せずに済みます。
 
 ## クイックスタート（ローカル）
@@ -119,6 +120,8 @@ test/emulator/with-emulator.sh npm run test:emulator    # aws-emulator を入れ
 }
 ```
 
+管理画面で CloudWatch ログを見るために `ADMIN_LOGS_ENABLED=true` を有効にする場合は、`arn:aws:logs:<region>:<account>:log-group:/aws/lambda-microvms/*`（または設定した `AWS_LOG_GROUP_PREFIX`）に対する `logs:FilterLogEvents` も付与してください。
+
 ロールを使えないマシンでは、同じポリシーを付けた IAM ユーザーの `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` を設定してください。
 
 ### 2. Cloudflare Tunnel と Access の設定
@@ -176,10 +179,14 @@ DATABASE_URL=postgres://hatch:password@db.internal:5432/hatch
 | `COLD_START_LOADING_PAGE` | No | `true` | 起動中のブラウザに自動再読み込みの HTML（`503`）を返す |
 | `ZOMBIE_TTL_DAYS` | No | `14` | 最後の登録から環境を自動破棄するまでの日数 |
 | `SWEEP_INTERVAL_SECONDS` | No | `60` | 期限切れの環境と、再試行時刻が来た片付けを処理する間隔 |
-| `AWS_ENDPOINT_URL` | No | — | AWS の API 呼び出しを AWS ではなくこの URL に送る（ローカルの AWS Emulator など。`AWS_ENDPOINT_URL_LAMBDA` があればそちらを優先）。本番では設定しないこと |
+| `AWS_ENDPOINT_URL` | No | — | AWS の API 呼び出しを AWS ではなくこの URL に送る（ローカルの AWS Emulator など。`AWS_ENDPOINT_URL_LAMBDA` / `AWS_ENDPOINT_URL_LOGS` があればそちらを優先）。本番では設定しないこと |
 | `AWS_MICROVM_EXECUTION_ROLE_ARN` | No | — | `RunMicrovm` に渡す IAM 実行ロールの ARN |
 | `AWS_EGRESS_NETWORK_CONNECTORS` | No | — | Egress Network Connector の ARN（カンマ区切り） |
 | `AWS_SHELL_INGRESS` | No | `false` | `true` にすると、MicroVM をシェル接続つきで起動する（[MicroVM のシェルに入る](#microvm-のシェルに入る)を参照） |
+| `ADMIN_LOGS_ENABLED` | No | `false` | `true` にすると、CloudWatch `FilterLogEvents` で `/admin/envs/:envId/logs` を有効にする |
+| `AWS_LOG_GROUP_PREFIX` | No | `/aws/lambda-microvms` | 管理画面のリンクやログ取得で使う CloudWatch ロググループのプレフィックス |
+| `DESTROY_WEBHOOK_URL` | No | — | 管理画面・放置破棄（または `DELETE /destroy?notify=true`）時に通知する HTTP(S) Webhook URL |
+| `DESTROY_WEBHOOK_SECRET` | No | `CI_WEBHOOK_SECRET` | Webhook の `X-Hatch-Signature-256` HMAC-SHA256 署名に使う共有シークレット |
 | `CF_ACCESS_TEAM_DOMAIN` | Access 利用時 | — | Cloudflare Access のチームドメイン（例: `your-team.cloudflareaccess.com`） |
 | `CF_ACCESS_ADMIN_AUD` | `/admin` 利用時 | — | `<API_HOSTNAME>/admin` を保護する Access アプリケーションの AUD（未設定なら `503` で閉じる） |
 | `CF_ACCESS_AUD` | No | — | プレビューのサブドメインを保護する Access アプリケーションの AUD（`CF_ACCESS_TEAM_DOMAIN` が必要。未設定ならプレビューは誰でも開ける） |
@@ -191,7 +198,7 @@ AWS の認証情報は、AWS 標準の認証チェーン（インスタンスロ
 動いているプレビューの中でコマンドを実行したいとき（`bin/rails console` など）に使う、デバッグ用の機能です。AWS Lambda MicroVMs の shell access を使います。
 
 1. `hatch` に `AWS_SHELL_INGRESS=true` を設定して、起動し直します。
-2. 対象の MicroVM を起動し直します。シェル接続は MicroVM の起動時にしか付けられないため、設定の前から動いている MicroVM には入れません。イメージを登録し直す（CI を再実行する）か、7 時間 45 分ごとの入れ替えを待ちます。
+2. 対象の MicroVM を起動し直します（`POST /api/envs/<envId>/restart` または管理画面の「Restart MicroVM」ボタン）。シェル接続は MicroVM の起動時にしか付けられないため、設定の前から動いている MicroVM には入れません。
 3. `GET /api/envs/<envId>/status` の `microvmId` を調べ、Lambda のコンソールでその MicroVM を選んで「Connect」を押します。CLI から入る場合は、`aws lambda-microvms create-microvm-shell-auth-token --microvm-identifier <microvmId> --expiration-in-minutes 30` でトークンを発行します。
 4. シェルの中で、アプリのコンテナに入ります。
 
@@ -232,6 +239,14 @@ curl "https://api.preview.example.com/api/envs" \
       "imageIdentifier": "arn:aws:lambda:ap-northeast-1:123456789012:microvm-image:pr-123",
       "imageVersion": "3",
       "microvmId": "...",
+      "metadata": {
+        "title": "Add preview UI",
+        "branch": "feat/ui",
+        "commitSha": "0123456789abcdef",
+        "sourceUrl": "https://github.com/org/repo/pull/123",
+        "author": "alice"
+      },
+      "configKeys": ["FEATURE_FLAG"],
       "registeredAt": "2026-11-20T01:23:45.000Z",
       "updatedAt": "2026-11-24T05:00:00.000Z",
       "createdAt": "2026-11-24T05:01:10.000Z",
@@ -242,7 +257,7 @@ curl "https://api.preview.example.com/api/envs" \
 }
 ```
 
-`state` は `running`（MicroVM の記録があり、稼働期限内。AWS 側で先に終了していた場合は、次のアクセスで作り直します）、`booting`、`idle`（登録済みで MicroVM 未起動）のいずれかです。`zombieAt` は、再登録されなければ環境を自動で破棄する時刻です。AWS リソースの削除を再試行待ちのときは `cleanupPending` が付きます。
+`state` は `running`（MicroVM の記録があり、稼働期限内。AWS 側で先に終了していた場合は、次のアクセスで作り直します）、`booting`、`idle`（登録済みで MicroVM 未起動）のいずれかです。設定されている場合は `metadata` と `configKeys`（キー名のみ、値は返しません）も含まれます。`zombieAt` は、再登録されなければ環境を自動で破棄する時刻です。AWS リソースや Webhook の再試行待ちのときは `cleanupPending` が付きます。
 
 ### イメージの登録
 
@@ -250,12 +265,13 @@ curl "https://api.preview.example.com/api/envs" \
 curl -X POST "https://api.preview.example.com/api/envs/pr-123/register" \
   -H "Content-Type: application/json" \
   -H "X-CI-Secret: $CI_WEBHOOK_SECRET" \
-  -d '{"imageIdentifier":"arn:aws:lambda:ap-northeast-1:123456789012:microvm-image:pr-123"}'
+  -d '{
+    "imageIdentifier": "arn:aws:lambda:ap-northeast-1:123456789012:microvm-image:pr-123",
+    "metadata": { "title": "Add preview UI", "branch": "feat/ui", "commitSha": "01234567", "sourceUrl": "https://github.com/org/repo/pull/123", "author": "alice" }
+  }'
 ```
 
-互換エイリアスとして `imageId`、任意項目として `imageVersion` も指定できます。
-
-同じ環境に何度登録しても構いません。古い MicroVM を終了し、次のアクセスで新しいイメージを起動します。
+互換エイリアスとして `imageId`、任意項目として `imageVersion`、`metadata`（`title`, `branch`, `commitSha`, `sourceUrl`, `author`）、`config`（実行時 Config Vars の初期値）も指定できます。同じ環境に何度登録しても構いません。古い MicroVM を終了し、`config` を省略した場合は既存の実行時 Config Vars を維持したまま、次のアクセスで新しいイメージを起動します。
 
 ### 状態の確認
 
@@ -264,6 +280,31 @@ curl "https://api.preview.example.com/api/envs/pr-123/status" \
   -H "X-CI-Secret: $CI_WEBHOOK_SECRET"
 ```
 
+設定されている場合は `metadata` と `configKeys` も返します。
+
+### MicroVM の再起動
+
+```bash
+curl -X POST "https://api.preview.example.com/api/envs/pr-123/restart" \
+  -H "X-CI-Secret: $CI_WEBHOOK_SECRET"
+```
+
+登録されているイメージや Config Vars を変えずに稼働中の MicroVM だけを終了し、次のアクセスで新しい MicroVM を起動させます。未登録の環境では `404` を返します。
+
+### 実行時 Config Vars
+
+```bash
+curl "https://api.preview.example.com/api/envs/pr-123/config" \
+  -H "X-CI-Secret: $CI_WEBHOOK_SECRET"
+
+curl -X PATCH "https://api.preview.example.com/api/envs/pr-123/config" \
+  -H "Content-Type: application/json" \
+  -H "X-CI-Secret: $CI_WEBHOOK_SECRET" \
+  -d '{"vars":{"FEATURE_FLAG":"true","OLD_VAR":null}}'
+```
+
+`PATCH` は `vars` をマージし（`null` で削除）、generation を更新して稼働中の MicroVM を終了します。1 つ以上設定されている場合、次の `RunMicrovm` に `{"env":{"HATCH_ENV_ID":"pr-123","HATCH_PREVIEW_URL":"https://pr-123.preview.example.com/",...}}` が `runHookPayload` として渡されるため（最大 50 個、4,096 バイトまで）、イメージを作り直さずに Config Vars を反映できます。`runHookPayload` を受け取ってアプリを起動する依存なしの `/run` フックヘルパーは [`examples/github-actions/scripts/hatch-run-hook.mjs`](examples/github-actions/scripts/hatch-run-hook.mjs) を参照してください。
+
 ### 環境の破棄
 
 ```bash
@@ -271,7 +312,9 @@ curl -X DELETE "https://api.preview.example.com/api/envs/pr-123/destroy" \
   -H "X-CI-Secret: $CI_WEBHOOK_SECRET"
 ```
 
-稼働中の MicroVM を終了し、イメージと環境の登録を削除します。AWS 側の削除に一部失敗した場合は、残ったリソースを `cleanupPending` に入れて `502` を返し、10 分ごとに自動で再試行します。登録のない環境を破棄しても成功として扱います。
+稼働中の MicroVM を終了し、イメージと環境の登録を削除します。AWS 側の削除や Webhook 送信に失敗した場合は、残った対象を `cleanupPending` に入れて `502` を返し、10 分ごとに自動で再試行します。登録のない環境を破棄しても成功として扱います。
+
+`DESTROY_WEBHOOK_URL` が設定されている場合、管理画面からの破棄（`reason: "admin"`）、放置 TTL による自動破棄（`reason: "zombie"`）、または `?notify=true` を付けた `DELETE /destroy`（`reason: "api"`）で署名付き `POST`（`X-Hatch-Event: env.destroyed`、`X-Hatch-Timestamp`、`X-Hatch-Signature-256: sha256=<hmac-sha256("${timestamp}.${body}", secret)>`）を送ります。クエリなしの `DELETE /destroy` では送信しません。
 
 ## CI 連携の例（GitHub Actions）
 
@@ -279,31 +322,31 @@ curl -X DELETE "https://api.preview.example.com/api/envs/pr-123/destroy" \
 
 | ワークフロー | タイミング | やること |
 | :--- | :--- | :--- |
-| [`preview-deploy.yml`](examples/github-actions/preview-deploy.yml) | PR の作成・更新 | アプリのイメージを ECR に push → PR 用 DB の作成と seed → MicroVM イメージの作成 / 更新 → `hatch` に登録 → 古いバージョンの削除 → PR にプレビューの URL をコメント |
-| [`preview-cleanup.yml`](examples/github-actions/preview-cleanup.yml) | PR のクローズ | `hatch` で破棄 → PR 用 DB の削除 → ECR のタグと S3 の成果物の削除 |
+| [`preview-deploy.yml`](examples/github-actions/preview-deploy.yml) | PR の作成・更新・ラベル付与 | GitHub Deployment の作成 → アプリのイメージを ECR に push → PR 用 DB の作成・マイグレーション → MicroVM イメージの作成 / 更新 → `hatch` へイメージと PR メタデータを登録 → 古いバージョンの削除 → PR にコメントと Deployment 状態の更新 |
+| [`preview-cleanup.yml`](examples/github-actions/preview-cleanup.yml) | PR のクローズ・ラベル解除・手動実行 | `hatch` で破棄 → PR 用 DB の削除 → ECR のタグと S3 の成果物の削除 → GitHub Deployments を `inactive` に更新 |
 | [`preview-sweep.yml`](examples/github-actions/preview-sweep.yml) | 毎日 / 手動 | 閉じた PR の DB と MicroVM イメージの取り残しを片付ける |
 
 ### イメージの持ち方
 
 - **コンテナイメージ（ECR）**: `pr-<番号>-<ブランチ名>` をタグにして push し（タグに使えない文字は `-` に置き換えます）、同じブランチは同じタグを上書きします。タグの外れた古いイメージは、ECR のライフサイクル（[`examples/aws/ecr-lifecycle-policy.json`](examples/aws/ecr-lifecycle-policy.json)）で消えます。プレビュー専用のリポジトリを使ってください。
-- **MicroVM イメージ**: PR ごとに 1 つの名前（`preview-pr-<番号>`）で作り、push のたびに `update-microvm-image` で新しいバージョンを足します。イメージの数は PR の数で済み（1 リージョン 100 個まで）、バージョンは新しい 2 つだけを残して消します（1 イメージ 50 個まで）。直前のバージョンは、`hatch` が終了させたばかりの MicroVM がまだ使っていることがあるため残します。
+- **MicroVM イメージ**: PR ごとに 1 つの名前（`preview-pr-<番号>`）で作り、push のたびに `update-microvm-image` で新しいバージョンを足します。イメージの数は PR の数で済み（1 リージョン 100 個まで）、バージョンは新しい 2 つだけを残して消します（1 イメージ 50 個まで）。直前のバージョンは、`hatch` が終了させたばかりの MicroVM がまだ使っていることがあるため残します。`PREVIEW_REQUIRED_LABEL`（例: `preview`）を設定すると、そのラベルが付いた PR だけプレビューを作成できるため 100 個の上限を回避しやすく、ラベルを外すと `preview-cleanup.yml` が自動で片付けます。`preview-cleanup.yml` は `workflow_dispatch`（`pr_number` 指定）による手動実行にも対応しています。
 - `hatch` には同じ ARN を登録し直します。`hatch` は古い MicroVM を終了し、次のアクセスで最新のバージョンから起動します。
 - MicroVM は `arm64` なので、アプリのイメージは `arm64` でビルドします（例では arm64 のランナーを使います）。ベースのコンテナイメージは、公開イメージか同じアカウントの ECR から取得できるものに限られます。
 - MicroVM イメージは、アプリのイメージを digest で指定した `FROM` に、どのイメージから作ったかを書いた小さなファイルを `COPY` する Dockerfile から作ります。`FROM` だけで新しいレイヤーが無いと、OCI 形式で push したイメージ（`docker buildx` の既定）のビルドが `An unknown error occurred.` で失敗するためです。ビルドロールには、ECR から pull する権限が必要です。
 
 ### DB のセットアップ
 
-ビルドしたアプリのイメージで `PREVIEW_DB_SETUP_COMMAND`（既定 `bin/rails db:prepare`）を実行します。データベースが無ければ作ってスキーマと seed を流し、あればマイグレーションだけを流すように、何度実行しても同じ結果になるコマンドにしてください。GitHub のランナーから DB に届く必要があります。届かない場合は、VPC 内のセルフホストランナーや ECS の one-off タスクで実行してください。
+既定では、ビルドしたアプリのイメージで `PREVIEW_DB_SETUP_COMMAND`（既定 `bin/rails db:prepare`）を実行します。初回作成と以降のマイグレーションでコマンドを分けたい場合は、`PREVIEW_DB_POSTDEPLOY_COMMAND`（DB が未作成のときに実行）および `PREVIEW_DB_RELEASE_COMMAND`（作成済みのときに実行、既定 `bin/rails db:migrate`）を設定してください。GitHub のランナーから DB に届く必要があります。届かない場合は、VPC 内のセルフホストランナーや ECS の one-off タスクで実行してください。
 
 MicroVM から VPC 内の DB に接続するには、egress の Network Connector を作り、`PREVIEW_EGRESS_CONNECTOR`（イメージのビルド時）と `hatch` の `AWS_EGRESS_NETWORK_CONNECTORS`（実行時）に設定します。
 
 ### 片付け
 
-PR のクローズ時に片付けます。ただし、このジョブの失敗、`hatch` の自動破棄（放置 `ZOMBIE_TTL_DAYS` 日）、管理画面からの破棄では DB が残るため、`preview-sweep.yml` が毎日、開いていない PR の DB と MicroVM イメージを消します。AWS の `terminate` フックは、7 時間 45 分ごとの入れ替えや再登録でも呼ばれるため、片付けには使いません。
+PR のクローズや必須ラベルの解除時に片付けます。ただし、このジョブの失敗、`hatch` の自動破棄（放置 `ZOMBIE_TTL_DAYS` 日）、管理画面からの破棄では DB が残るため、`preview-sweep.yml` が毎日、開いていない PR の DB と MicroVM イメージを消します。AWS の `terminate` フックは、7 時間 45 分ごとの入れ替えや再登録でも呼ばれるため、片付けには使いません。
 
 ### 設定
 
-1. 3 つのワークフローをアプリ側リポジトリの `.github/workflows/` に、`examples/github-actions/scripts/*.sh` を `.github/hatch/` にコピーします。
+1. 3 つのワークフローをアプリ側リポジトリの `.github/workflows/` に、`examples/github-actions/scripts/*.sh`（実行時 Config Vars を使う場合は `hatch-run-hook.mjs` も）を `.github/hatch/` にコピーします。
 2. AWS に次のものを用意します（ポリシーの例は [`examples/aws/`](examples/aws/)）。
    - プレビュー専用の ECR リポジトリ（ライフサイクルは `ecr-lifecycle-policy.json`）
    - コード成果物用の S3 バケット（ライフサイクルは `s3-lifecycle-configuration.json`。成果物はイメージのビルドが終われば不要なので、PR を閉じたときに消し損ねても 7 日で消えます）
@@ -320,7 +363,10 @@ PR のクローズ時に片付けます。ただし、このジョブの失敗�
 | `PREVIEW_BUILD_ROLE_ARN` | vars | `arn:aws:iam::123456789012:role/app-preview-microvm-build` |
 | `HATCH_API_BASE_URL` | vars | `https://api.preview.example.com` |
 | `PREVIEW_BASE_DOMAIN` | vars | `preview.example.com` |
+| `PREVIEW_REQUIRED_LABEL` | vars（任意） | `preview`（ラベルによるオプトイン有効化） |
 | `PREVIEW_DB_SETUP_COMMAND` | vars（任意） | `bin/rails db:prepare` |
+| `PREVIEW_DB_POSTDEPLOY_COMMAND` | vars（任意） | `bin/rails db:prepare db:seed` |
+| `PREVIEW_DB_RELEASE_COMMAND` | vars（任意） | `bin/rails db:migrate` |
 | `PREVIEW_EGRESS_CONNECTOR` | vars（任意） | egress の Network Connector の ARN |
 | `CI_WEBHOOK_SECRET` | secrets | `hatch` の `CI_WEBHOOK_SECRET` と同じ値 |
 | `PREVIEW_DATABASE_URL_BASE` | secrets | `postgres://user:pass@db.example.internal:5432`（データベース名なし） |

@@ -25,12 +25,23 @@ export interface Config {
     region: string;
     /** Send AWS API calls here instead of to AWS (e.g. a local AWS Emulator). */
     endpointUrl?: string;
+    /** Send CloudWatch Logs API calls here instead of to AWS. */
+    logsEndpointUrl?: string;
+    /** Prefix for MicroVM CloudWatch log groups (default: "/aws/lambda-microvms"). */
+    logGroupPrefix: string;
+    /** Allow viewing recent CloudWatch logs inside the Admin UI. */
+    adminLogsEnabled: boolean;
     /** Port the application listens on inside the MicroVM. */
     targetPort: number;
     executionRoleArn?: string;
     egressNetworkConnectors: string[];
     /** Start MicroVMs with shell access (the SHELL_INGRESS connector), for debugging from the Lambda console. */
     shellIngress: boolean;
+  };
+  /** Optional webhook notified when an environment is destroyed by Admin UI or idle sweep. */
+  destroyWebhook?: {
+    url: string;
+    secret: string;
   };
   access: {
     /** Cloudflare Access team domain, e.g. your-team.cloudflareaccess.com. */
@@ -68,6 +79,25 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     throw new Error("DATABASE_URL must be a postgres:// URL (leave it unset to use the SQLite file at DATABASE_PATH)");
   }
 
+  const ciWebhookSecret = env.CI_WEBHOOK_SECRET!;
+  const destroyWebhookUrl = optional(env.DESTROY_WEBHOOK_URL);
+  let destroyWebhook: Config["destroyWebhook"];
+  if (destroyWebhookUrl) {
+    let parsed: URL;
+    try {
+      parsed = new URL(destroyWebhookUrl);
+    } catch {
+      throw new Error("DESTROY_WEBHOOK_URL must be a valid http:// or https:// URL");
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("DESTROY_WEBHOOK_URL must use http:// or https://");
+    }
+    destroyWebhook = {
+      url: destroyWebhookUrl,
+      secret: optional(env.DESTROY_WEBHOOK_SECRET) ?? ciWebhookSecret,
+    };
+  }
+
   return {
     host: optional(env.HOST) ?? "0.0.0.0",
     port: positiveInt(env.PORT, 8787, 65535),
@@ -75,7 +105,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     databaseUrl,
     apiHostname: env.API_HOSTNAME!.trim().toLowerCase(),
     previewBaseDomain: env.PREVIEW_BASE_DOMAIN!.trim().toLowerCase(),
-    ciWebhookSecret: env.CI_WEBHOOK_SECRET!,
+    ciWebhookSecret,
     coldStartLoadingPage: (optional(env.COLD_START_LOADING_PAGE) ?? "true") === "true",
     zombieTtlMs: positiveInt(env.ZOMBIE_TTL_DAYS, DEFAULT_ZOMBIE_TTL_DAYS) * 24 * 60 * 60 * 1000,
     sweepIntervalMs: positiveInt(env.SWEEP_INTERVAL_SECONDS, DEFAULT_SWEEP_INTERVAL_SECONDS) * 1000,
@@ -83,6 +113,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       region: env.AWS_REGION!.trim(),
       // The same variables the AWS SDKs and CLI read; the service-specific one wins.
       endpointUrl: (optional(env.AWS_ENDPOINT_URL_LAMBDA) ?? optional(env.AWS_ENDPOINT_URL))?.replace(/\/+$/, ""),
+      logsEndpointUrl: (optional(env.AWS_ENDPOINT_URL_LOGS) ?? optional(env.AWS_ENDPOINT_URL))?.replace(/\/+$/, ""),
+      logGroupPrefix: (optional(env.AWS_LOG_GROUP_PREFIX) ?? "/aws/lambda-microvms").replace(/\/+$/, ""),
+      adminLogsEnabled: optional(env.ADMIN_LOGS_ENABLED) === "true",
       targetPort: positiveInt(env.APP_TARGET_PORT, 8080, 65535),
       executionRoleArn: optional(env.AWS_MICROVM_EXECUTION_ROLE_ARN),
       egressNetworkConnectors: (env.AWS_EGRESS_NETWORK_CONNECTORS ?? "")
@@ -91,6 +124,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
         .filter(Boolean),
       shellIngress: optional(env.AWS_SHELL_INGRESS) === "true",
     },
+    ...(destroyWebhook ? { destroyWebhook } : {}),
     access: {
       teamDomain: optional(env.CF_ACCESS_TEAM_DOMAIN),
       previewAud: optional(env.CF_ACCESS_AUD),

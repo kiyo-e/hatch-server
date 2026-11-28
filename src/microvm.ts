@@ -25,6 +25,7 @@ export interface RunMicroVmParams {
   /** Also accept interactive shell connections, next to the HTTP endpoint. Fixed for the MicroVM's lifetime. */
   shellIngress?: boolean;
   clientToken?: string;
+  runHookPayload?: string;
 }
 
 export interface RunMicroVmResult {
@@ -147,6 +148,9 @@ export class AwsMicroVmClient implements MicroVmClient {
     }
     if (params.clientToken) {
       body.clientToken = params.clientToken;
+    }
+    if (params.runHookPayload !== undefined) {
+      body.runHookPayload = params.runHookPayload;
     }
 
     const res = await this.signedFetch("/microvms", {

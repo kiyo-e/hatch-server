@@ -1,7 +1,18 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { CleanupKind, CleanupRecord, EnvRecord, RegisterEnvParams, Store, VmRecord } from "./store.ts";
+import {
+  applyConfigPatch,
+  buildDestroyWebhookPayload,
+  type CleanupKind,
+  type CleanupRecord,
+  type DestroyEnvOptions,
+  type EnvMetadata,
+  type EnvRecord,
+  type RegisterEnvParams,
+  type Store,
+  type VmRecord,
+} from "./store.ts";
 
 interface EnvRow {
   env_id: string;
@@ -12,6 +23,8 @@ interface EnvRow {
   microvm_id: string | null;
   endpoint_url: string | null;
   vm_created_at: number | null;
+  metadata_json: string | null;
+  config_json: string | null;
   registered_at: number;
   updated_at: number;
 }
@@ -23,7 +36,7 @@ interface CleanupRow {
   retry_at: number;
 }
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 const SCHEMA = `
 CREATE TABLE envs (
@@ -35,13 +48,15 @@ CREATE TABLE envs (
   microvm_id TEXT,
   endpoint_url TEXT,
   vm_created_at INTEGER,
+  metadata_json TEXT,
+  config_json TEXT,
   registered_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 ) STRICT;
 
 CREATE TABLE cleanups (
   env_id TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('microvm', 'image')),
+  kind TEXT NOT NULL CHECK (kind IN ('microvm', 'image', 'webhook')),
   resource_id TEXT NOT NULL,
   retry_at INTEGER NOT NULL,
   PRIMARY KEY (env_id, kind, resource_id)
@@ -51,7 +66,29 @@ CREATE INDEX envs_zombie_at ON envs (zombie_at);
 CREATE INDEX cleanups_retry_at ON cleanups (retry_at);
 `;
 
+const MIGRATE_V1_TO_V2 = `
+ALTER TABLE envs ADD COLUMN metadata_json TEXT;
+ALTER TABLE envs ADD COLUMN config_json TEXT;
+
+CREATE TABLE cleanups_v2 (
+  env_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('microvm', 'image', 'webhook')),
+  resource_id TEXT NOT NULL,
+  retry_at INTEGER NOT NULL,
+  PRIMARY KEY (env_id, kind, resource_id)
+) STRICT;
+
+INSERT INTO cleanups_v2 (env_id, kind, resource_id, retry_at)
+  SELECT env_id, kind, resource_id, retry_at FROM cleanups;
+
+DROP TABLE cleanups;
+ALTER TABLE cleanups_v2 RENAME TO cleanups;
+CREATE INDEX cleanups_retry_at ON cleanups (retry_at);
+`;
+
 function toEnv(row: EnvRow): EnvRecord {
+  const metadata = row.metadata_json !== null ? (JSON.parse(row.metadata_json) as EnvMetadata) : undefined;
+  const configVars = row.config_json !== null ? (JSON.parse(row.config_json) as Record<string, string>) : undefined;
   return {
     envId: row.env_id,
     imageIdentifier: row.image_identifier,
@@ -61,6 +98,8 @@ function toEnv(row: EnvRow): EnvRecord {
     microvmId: row.microvm_id ?? undefined,
     endpointUrl: row.endpoint_url ?? undefined,
     vmCreatedAt: row.vm_created_at ?? undefined,
+    ...(metadata !== undefined ? { metadata } : {}),
+    ...(configVars !== undefined ? { configVars } : {}),
     registeredAt: row.registered_at,
     updatedAt: row.updated_at,
   };
@@ -102,6 +141,11 @@ export class SqliteStore implements Store {
         this.db.exec(SCHEMA);
         this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       });
+    } else if (version === 1) {
+      this.transaction(() => {
+        this.db.exec(MIGRATE_V1_TO_V2);
+        this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      });
     }
   }
 
@@ -137,10 +181,20 @@ export class SqliteStore implements Store {
       if (previous?.microvmId) {
         this.insertCleanup(params.envId, "microvm", previous.microvmId, params.cleanupRetryAt);
       }
+      const metadataJson = params.metadata ? JSON.stringify(params.metadata) : null;
+      const hasConfigVars = params.configVars !== undefined;
+      const configJson =
+        params.configVars && Object.keys(params.configVars).length > 0 ? JSON.stringify(params.configVars) : null;
       this.db
         .prepare(
-          `INSERT INTO envs (env_id, image_identifier, image_version, generation, zombie_at, registered_at, updated_at)
-           VALUES (:envId, :imageIdentifier, :imageVersion, :generation, :zombieAt, :now, :now)
+          `INSERT INTO envs (
+             env_id, image_identifier, image_version, generation, zombie_at,
+             metadata_json, config_json, registered_at, updated_at
+           )
+           VALUES (
+             :envId, :imageIdentifier, :imageVersion, :generation, :zombieAt,
+             :metadataJson, :configJson, :now, :now
+           )
            ON CONFLICT (env_id) DO UPDATE SET
              image_identifier = excluded.image_identifier,
              image_version = excluded.image_version,
@@ -149,6 +203,8 @@ export class SqliteStore implements Store {
              microvm_id = NULL,
              endpoint_url = NULL,
              vm_created_at = NULL,
+             metadata_json = excluded.metadata_json,
+             config_json = CASE WHEN :hasConfigVars = 1 THEN excluded.config_json ELSE envs.config_json END,
              updated_at = excluded.updated_at`
         )
         .run({
@@ -157,6 +213,9 @@ export class SqliteStore implements Store {
           imageVersion: params.imageVersion ?? null,
           generation: params.generation,
           zombieAt: params.zombieAt,
+          metadataJson,
+          configJson,
+          hasConfigVars: hasConfigVars ? 1 : 0,
           now: params.now,
         });
       this.deleteCleanup(params.envId, "image", params.imageIdentifier);
@@ -183,7 +242,55 @@ export class SqliteStore implements Store {
       .run(envId, microvmId);
   }
 
-  async destroyEnv(envId: string, cleanupRetryAt: number): Promise<boolean> {
+  async resetVm(
+    envId: string,
+    generation: string,
+    cleanupRetryAt: number
+  ): Promise<{ previousMicrovmId?: string } | undefined> {
+    return this.transaction(() => {
+      const current = this.readEnv(envId);
+      if (!current) return undefined;
+      if (current.microvmId) {
+        this.insertCleanup(envId, "microvm", current.microvmId, cleanupRetryAt);
+      }
+      this.db
+        .prepare(
+          `UPDATE envs SET generation = ?, microvm_id = NULL, endpoint_url = NULL, vm_created_at = NULL
+           WHERE env_id = ?`
+        )
+        .run(generation, envId);
+      return { previousMicrovmId: current.microvmId };
+    });
+  }
+
+  async patchConfigVars(
+    envId: string,
+    patch: Record<string, string | null>,
+    generation: string,
+    now: number,
+    cleanupRetryAt: number
+  ): Promise<{ configVars: Record<string, string>; previousMicrovmId?: string } | undefined> {
+    return this.transaction(() => {
+      const current = this.readEnv(envId);
+      if (!current) return undefined;
+      const next = applyConfigPatch(current.configVars, patch);
+      const configJson = Object.keys(next).length > 0 ? JSON.stringify(next) : null;
+      if (current.microvmId) {
+        this.insertCleanup(envId, "microvm", current.microvmId, cleanupRetryAt);
+      }
+      this.db
+        .prepare(
+          `UPDATE envs
+           SET config_json = ?, generation = ?, updated_at = ?,
+               microvm_id = NULL, endpoint_url = NULL, vm_created_at = NULL
+           WHERE env_id = ?`
+        )
+        .run(configJson, generation, now, envId);
+      return { configVars: next, previousMicrovmId: current.microvmId };
+    });
+  }
+
+  async destroyEnv(envId: string, cleanupRetryAt: number, options?: DestroyEnvOptions): Promise<boolean> {
     return this.transaction(() => {
       const current = this.readEnv(envId);
       if (!current) return false;
@@ -191,6 +298,14 @@ export class SqliteStore implements Store {
         this.insertCleanup(envId, "microvm", current.microvmId, cleanupRetryAt);
       }
       this.insertCleanup(envId, "image", current.imageIdentifier, cleanupRetryAt);
+      if (options?.enqueueWebhook) {
+        this.insertCleanup(
+          envId,
+          "webhook",
+          buildDestroyWebhookPayload(envId, current, options.enqueueWebhook),
+          cleanupRetryAt
+        );
+      }
       this.db.prepare("DELETE FROM envs WHERE env_id = ?").run(envId);
       return true;
     });
@@ -211,7 +326,10 @@ export class SqliteStore implements Store {
 
   async listCleanups(envId: string): Promise<CleanupRecord[]> {
     const rows = this.db
-      .prepare("SELECT * FROM cleanups WHERE env_id = ? ORDER BY kind DESC, rowid")
+      .prepare(
+        `SELECT * FROM cleanups WHERE env_id = ?
+         ORDER BY CASE kind WHEN 'microvm' THEN 0 WHEN 'image' THEN 1 ELSE 2 END, rowid`
+      )
       .all(envId) as unknown as CleanupRow[];
     return rows.map(toCleanup);
   }

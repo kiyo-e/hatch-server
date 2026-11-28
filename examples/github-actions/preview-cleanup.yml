@@ -1,58 +1,104 @@
-# Cleans up the preview environment when a PR is closed (example for application repositories).
+# Cleans up the preview environment when a PR is closed, its required preview label is removed, or via manual dispatch.
 #   1. Destroy the environment on hatch (terminates MicroVM and deletes MicroVM image; hatch retries failures)
 #   2. Drop the PR database
 #   3. Delete the ECR branch tag and S3 build artifacts
+#   4. Mark GitHub Deployments for this preview as inactive
 # Missed cleanups (job failures, zombie TTL auto-destruction, or Admin UI destroys) are caught by preview-sweep.yml.
 name: Cleanup PR Preview
 
 on:
   pull_request:
-    types: [closed]
+    types: [closed, unlabeled]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR number to clean up (e.g. 123)"
+        required: true
+        type: string
 
 concurrency:
-  group: preview-${{ github.event.pull_request.number }}
+  group: preview-${{ github.event.pull_request.number || inputs.pr_number }}
   cancel-in-progress: false
 
 permissions:
   id-token: write
   contents: read
   pull-requests: read
+  deployments: write
 
 jobs:
   cleanup:
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.event_name == 'workflow_dispatch' || (
+        github.event.pull_request.head.repo.full_name == github.repository && (
+          github.event.action == 'closed' ||
+          (github.event.action == 'unlabeled' && vars.PREVIEW_REQUIRED_LABEL != '' && github.event.label.name == vars.PREVIEW_REQUIRED_LABEL)
+        )
+      )
     runs-on: ubuntu-24.04-arm
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}
-      ENV_ID: pr-${{ github.event.pull_request.number }}
-      IMAGE_NAME: preview-pr-${{ github.event.pull_request.number }}
-      DB_NAME: preview_pr_${{ github.event.pull_request.number }}
-      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+      ENV_ID: pr-${{ github.event.pull_request.number || inputs.pr_number }}
+      IMAGE_NAME: preview-pr-${{ github.event.pull_request.number || inputs.pr_number }}
+      DB_NAME: preview_pr_${{ github.event.pull_request.number || inputs.pr_number }}
     steps:
-      # Concurrency does not guarantee ordering between close and a quick reopen; recheck live PR state.
-      - name: Check if PR is still closed
+      # Concurrency does not guarantee ordering between close/unlabel and a quick reopen/relabel; recheck live PR state.
+      - name: Check if cleanup should proceed
         id: pr
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          REQUIRED_LABEL: ${{ vars.PREVIEW_REQUIRED_LABEL }}
+          EVENT_HEAD_REF: ${{ github.event.pull_request.head.ref }}
         run: |
-          state="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state --jq .state)"
-          if [ "$state" = "OPEN" ]; then
-            echo "PR #${PR_NUMBER} was reopened; skipping cleanup."
-            echo "closed=false" >> "$GITHUB_OUTPUT"
+          if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "::error::pr_number must contain digits only (got: ${PR_NUMBER})"
+            exit 1
+          fi
+
+          head_ref="$EVENT_HEAD_REF"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -z "$head_ref" ]; then
+              head_ref="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json headRefName --jq .headRefName 2>/dev/null || true)"
+            fi
+            echo "HEAD_REF=${head_ref}" >> "$GITHUB_ENV"
+            echo "should_clean=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "HEAD_REF=${head_ref}" >> "$GITHUB_ENV"
+          if [ "$ACTION" = "closed" ]; then
+            state="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state --jq .state)"
+            if [ "$state" = "OPEN" ]; then
+              echo "PR #${PR_NUMBER} was reopened; skipping cleanup."
+              echo "should_clean=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "should_clean=true" >> "$GITHUB_OUTPUT"
+            fi
+          elif [ "$ACTION" = "unlabeled" ]; then
+            has_label="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json labels \
+              --jq --arg lbl "$REQUIRED_LABEL" '[.labels[].name] | index($lbl) != null')"
+            if [ "$has_label" = "true" ]; then
+              echo "PR #${PR_NUMBER} still has label ${REQUIRED_LABEL}; skipping cleanup."
+              echo "should_clean=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "should_clean=true" >> "$GITHUB_OUTPUT"
+            fi
           else
-            echo "closed=true" >> "$GITHUB_OUTPUT"
+            echo "should_clean=false" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: aws-actions/configure-aws-credentials@v4
-        if: steps.pr.outputs.closed == 'true'
+        if: steps.pr.outputs.should_clean == 'true'
         with:
           role-to-assume: ${{ vars.PREVIEW_CI_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
 
       - name: Destroy the preview on hatch
         id: destroy
-        if: steps.pr.outputs.closed == 'true'
+        if: steps.pr.outputs.should_clean == 'true'
         continue-on-error: true # Continue DB/ECR/S3 cleanup even if hatch destroy fails
         env:
           CI_WEBHOOK_SECRET: ${{ secrets.CI_WEBHOOK_SECRET }}
@@ -63,7 +109,7 @@ jobs:
 
       - name: Drop the preview database
         id: drop
-        if: steps.pr.outputs.closed == 'true'
+        if: steps.pr.outputs.should_clean == 'true'
         continue-on-error: true # Continue ECR/S3 cleanup; preview-sweep.yml also cleans up DBs
         env:
           DATABASE_URL_BASE: ${{ secrets.PREVIEW_DATABASE_URL_BASE }}
@@ -74,20 +120,34 @@ jobs:
             -c "DROP DATABASE IF EXISTS \"${DB_NAME}\" WITH (FORCE)"
 
       - name: Delete the ECR tag and S3 artifacts
-        if: steps.pr.outputs.closed == 'true'
+        if: steps.pr.outputs.should_clean == 'true'
         env:
           REPOSITORY: ${{ vars.PREVIEW_ECR_REPOSITORY }}
           ARTIFACT_BUCKET: ${{ vars.PREVIEW_ARTIFACT_BUCKET }}
         run: |
-          tag="$(printf '%s-%s' "$ENV_ID" "$HEAD_REF" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-120)"
           # Run both deletions even if one fails (S3 artifacts are not covered by preview-sweep.yml)
           failed=0
-          aws ecr batch-delete-image --repository-name "$REPOSITORY" --image-ids "imageTag=${tag}" >/dev/null || failed=1
+          if [ -n "${HEAD_REF:-}" ]; then
+            tag="$(printf '%s-%s' "$ENV_ID" "$HEAD_REF" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-120)"
+            aws ecr batch-delete-image --repository-name "$REPOSITORY" --image-ids "imageTag=${tag}" >/dev/null || failed=1
+          fi
           aws s3 rm "s3://${ARTIFACT_BUCKET}/${IMAGE_NAME}/" --recursive >/dev/null || failed=1
           exit "$failed"
 
+      - name: Deactivate GitHub deployments
+        if: steps.pr.outputs.should_clean == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          deployment_ids="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/deployments?environment=preview/${ENV_ID}" --jq '.[].id')"
+          for id in $deployment_ids; do
+            jq -cn '{state: "inactive"}' \
+              | gh api "repos/${GITHUB_REPOSITORY}/deployments/${id}/statuses" --input - >/dev/null || true
+          done
+
       - name: Fail if the destroy or the database drop did not finish
-        if: steps.pr.outputs.closed == 'true' && (steps.destroy.outcome == 'failure' || steps.drop.outcome == 'failure')
+        if: steps.pr.outputs.should_clean == 'true' && (steps.destroy.outcome == 'failure' || steps.drop.outcome == 'failure')
         env:
           DESTROY: ${{ steps.destroy.outcome }}
           DROP: ${{ steps.drop.outcome }}

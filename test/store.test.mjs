@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { STORES, TEST_DATABASE_URL } from "./helpers/stores.mjs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { SqliteStore } from "../src/store-sqlite.ts";
+import { PostgresStore } from "../src/store-postgres.ts";
+import { STORES, TEST_DATABASE_URL, createPostgresSchema } from "./helpers/stores.mjs";
 
 // The same expectations for every store implementation. PostgreSQL takes part when
 // TEST_DATABASE_URL points at a server the tests may create schemas in.
@@ -196,6 +202,98 @@ for (const { name, open } of STORES) {
     );
   });
 
+  storeTest("metadata and configVars roundtrip, and omitted configVars preserves existing overrides on re-register", async (store) => {
+    const metadata = {
+      title: "Add feature X",
+      branch: "feat/x",
+      commitSha: "abcdef1",
+      sourceUrl: "https://github.com/org/repo/pull/1",
+      author: "alice",
+    };
+    await store.registerEnv(registration({ metadata, configVars: { FOO: "bar", BAZ: "1" } }));
+    const first = await store.getEnv("pr-1");
+    assert.deepEqual(first.metadata, metadata);
+    assert.deepEqual(first.configVars, { FOO: "bar", BAZ: "1" });
+
+    // Re-registering without configVars preserves existing overrides, while replacing metadata.
+    await store.registerEnv(registration({ imageIdentifier: "img-b", generation: "gen-2", now: T0 + 100 }));
+    const second = await store.getEnv("pr-1");
+    assert.equal(second.metadata, undefined);
+    assert.deepEqual(second.configVars, { FOO: "bar", BAZ: "1" });
+
+    // Passing empty configVars clears them.
+    await store.registerEnv(registration({ imageIdentifier: "img-c", generation: "gen-3", configVars: {}, now: T0 + 200 }));
+    const third = await store.getEnv("pr-1");
+    assert.equal(third.configVars, undefined);
+  });
+
+  storeTest("resetVm bumps generation, clears MicroVM, and queues previousMicrovmId", async (store) => {
+    assert.equal(await store.resetVm("pr-1", "gen-2", T0 + 10), undefined);
+    await store.registerEnv(registration());
+    assert.deepEqual(await store.resetVm("pr-1", "gen-2", T0 + 10), { previousMicrovmId: undefined });
+    assert.equal((await store.getEnv("pr-1")).generation, "gen-2");
+    assert.deepEqual(await store.listCleanups("pr-1"), []);
+
+    await store.setVm("pr-1", "gen-2", vm("mvm-1"));
+    assert.deepEqual(await store.resetVm("pr-1", "gen-3", T0 + 20), { previousMicrovmId: "mvm-1" });
+    const env = await store.getEnv("pr-1");
+    assert.equal(env.generation, "gen-3");
+    assert.equal(env.microvmId, undefined);
+    assert.equal(env.endpointUrl, undefined);
+    assert.equal(env.vmCreatedAt, undefined);
+    assert.deepEqual(await store.listCleanups("pr-1"), [
+      { envId: "pr-1", kind: "microvm", resourceId: "mvm-1", retryAt: T0 + 20 },
+    ]);
+  });
+
+  storeTest("patchConfigVars merges, deletes on null, clears empty object, bumps generation, and queues running VM", async (store) => {
+    assert.equal(await store.patchConfigVars("pr-1", { A: "1" }, "gen-2", T0 + 5, T0 + 10), undefined);
+    await store.registerEnv(registration());
+    await store.setVm("pr-1", "gen-1", vm("mvm-1"));
+
+    const res1 = await store.patchConfigVars("pr-1", { A: "1", B: "2" }, "gen-2", T0 + 50, T0 + 100);
+    assert.deepEqual(res1, { configVars: { A: "1", B: "2" }, previousMicrovmId: "mvm-1" });
+    const env1 = await store.getEnv("pr-1");
+    assert.deepEqual(env1.configVars, { A: "1", B: "2" });
+    assert.equal(env1.generation, "gen-2");
+    assert.equal(env1.updatedAt, T0 + 50);
+    assert.equal(env1.microvmId, undefined);
+
+    const res2 = await store.patchConfigVars("pr-1", { A: null, B: "3" }, "gen-3", T0 + 60, T0 + 100);
+    assert.deepEqual(res2, { configVars: { B: "3" }, previousMicrovmId: undefined });
+
+    const res3 = await store.patchConfigVars("pr-1", { B: null }, "gen-4", T0 + 70, T0 + 100);
+    assert.deepEqual(res3, { configVars: {}, previousMicrovmId: undefined });
+    assert.equal((await store.getEnv("pr-1")).configVars, undefined);
+  });
+
+  storeTest("destroyEnv with enqueueWebhook queues webhook payload and cleanups order microvm -> image -> webhook", async (store) => {
+    const metadata = { title: "PR 1", branch: "feat/a" };
+    await store.registerEnv(registration({ imageVersion: "7", metadata }));
+    await store.setVm("pr-1", "gen-1", vm("mvm-1"));
+
+    // Enqueue in reverse order too via enqueueCleanup to verify ordering independent of insertion order.
+    await store.enqueueCleanup("pr-1", "webhook", '{"dummy":1}', T0);
+    await store.destroyEnv("pr-1", T0 + 5, { enqueueWebhook: { reason: "admin", destroyedAt: T0 + 2 } });
+    const cleanups = await store.listCleanups("pr-1");
+    assert.deepEqual(
+      cleanups.map((c) => c.kind),
+      ["microvm", "image", "webhook", "webhook"]
+    );
+    assert.equal(cleanups[0].resourceId, "mvm-1");
+    assert.equal(cleanups[1].resourceId, "img-a");
+    assert.equal(cleanups[2].resourceId, '{"dummy":1}');
+    assert.deepEqual(JSON.parse(cleanups[3].resourceId), {
+      event: "env.destroyed",
+      envId: "pr-1",
+      reason: "admin",
+      destroyedAt: new Date(T0 + 2).toISOString(),
+      imageIdentifier: "img-a",
+      imageVersion: "7",
+      metadata,
+    });
+  });
+
   if (name === "postgres") {
     storeTest("refuses a database written by a newer version", async (store, { connect, query }) => {
       await query("UPDATE $schema.hatch_schema_version SET version = 99");
@@ -238,4 +336,102 @@ for (const { name, open } of STORES) {
       assert.equal((await query("SELECT count(*)::int AS n FROM $schema.hatch_envs")).rows[0].n, 2);
     });
   }
+}
+
+test("sqlite store: migrates schema v1 to v2 preserving existing rows and allowing webhooks", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "hatch-v1-"));
+  const dbPath = join(dir, "hatch.db");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const legacy = new DatabaseSync(dbPath);
+  legacy.exec(`
+    CREATE TABLE envs (
+      env_id TEXT PRIMARY KEY,
+      image_identifier TEXT NOT NULL,
+      image_version TEXT,
+      generation TEXT NOT NULL,
+      zombie_at INTEGER NOT NULL,
+      microvm_id TEXT,
+      endpoint_url TEXT,
+      vm_created_at INTEGER,
+      registered_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE cleanups (
+      env_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('microvm', 'image')),
+      resource_id TEXT NOT NULL,
+      retry_at INTEGER NOT NULL,
+      PRIMARY KEY (env_id, kind, resource_id)
+    ) STRICT;
+    INSERT INTO envs (env_id, image_identifier, image_version, generation, zombie_at, registered_at, updated_at)
+      VALUES ('pr-1', 'img-1', '2', 'gen-1', ${T0 + 1000}, ${T0}, ${T0});
+    INSERT INTO cleanups (env_id, kind, resource_id, retry_at)
+      VALUES ('pr-gone', 'image', 'img-old', ${T0});
+    PRAGMA user_version = 1;
+  `);
+  legacy.close();
+
+  const store = new SqliteStore(dbPath);
+  t.after(() => store.close());
+
+  const env = await store.getEnv("pr-1");
+  assert.equal(env.imageIdentifier, "img-1");
+  assert.equal(env.metadata, undefined);
+  assert.equal(env.configVars, undefined);
+  assert.deepEqual((await store.listCleanups("pr-gone")).map((c) => c.resourceId), ["img-old"]);
+
+  await store.enqueueCleanup("pr-gone", "webhook", '{"event":"env.destroyed"}', T0);
+  await store.patchConfigVars("pr-1", { LOG_LEVEL: "debug" }, "gen-2", T0 + 10, T0 + 20);
+  assert.deepEqual((await store.getEnv("pr-1")).configVars, { LOG_LEVEL: "debug" });
+});
+
+if (TEST_DATABASE_URL) {
+  test("postgres store: migrates schema v1 to v2 preserving existing rows and allowing webhooks", async (t) => {
+    const schema = await createPostgresSchema();
+    t.after(() => schema.drop());
+
+    await schema.query(`
+      CREATE TABLE $schema.hatch_schema_version (version INTEGER NOT NULL);
+      INSERT INTO $schema.hatch_schema_version (version) VALUES (1);
+      CREATE TABLE $schema.hatch_envs (
+        env_id TEXT PRIMARY KEY,
+        image_identifier TEXT NOT NULL,
+        image_version TEXT,
+        generation TEXT NOT NULL,
+        zombie_at BIGINT NOT NULL,
+        microvm_id TEXT,
+        endpoint_url TEXT,
+        vm_created_at BIGINT,
+        registered_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+      );
+      CREATE TABLE $schema.hatch_cleanups (
+        seq BIGINT GENERATED ALWAYS AS IDENTITY,
+        env_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('microvm', 'image')),
+        resource_id TEXT NOT NULL,
+        retry_at BIGINT NOT NULL,
+        PRIMARY KEY (env_id, kind, resource_id)
+      );
+      INSERT INTO $schema.hatch_envs (env_id, image_identifier, image_version, generation, zombie_at, registered_at, updated_at)
+        VALUES ('pr-1', 'img-1', '2', 'gen-1', ${T0 + 1000}, ${T0}, ${T0});
+      INSERT INTO $schema.hatch_cleanups (env_id, kind, resource_id, retry_at)
+        VALUES ('pr-gone', 'image', 'img-old', ${T0});
+    `);
+
+    const store = await PostgresStore.open(schema.url);
+    t.after(() => store.close());
+
+    assert.equal((await schema.query("SELECT version FROM $schema.hatch_schema_version")).rows[0].version, 2);
+    const env = await store.getEnv("pr-1");
+    assert.equal(env.imageIdentifier, "img-1");
+    assert.equal(env.metadata, undefined);
+    assert.equal(env.configVars, undefined);
+    assert.deepEqual((await store.listCleanups("pr-gone")).map((c) => c.resourceId), ["img-old"]);
+
+    await store.enqueueCleanup("pr-gone", "webhook", '{"event":"env.destroyed"}', T0);
+    await store.patchConfigVars("pr-1", { LOG_LEVEL: "debug" }, "gen-2", T0 + 10, T0 + 20);
+    assert.deepEqual((await store.getEnv("pr-1")).configVars, { LOG_LEVEL: "debug" });
+  });
 }

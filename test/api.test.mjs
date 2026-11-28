@@ -17,7 +17,13 @@ jwks.keys = [key];
 const SECRET = "test-secret";
 
 /** The app as the server sees it: plain HTTP, with the public hostname in the Host header. */
-function createWorld({ apiHostname = "api.preview.example.com", previewBaseDomain = "preview.example.com", env = {} } = {}) {
+function createWorld({
+  apiHostname = "api.preview.example.com",
+  previewBaseDomain = "preview.example.com",
+  env = {},
+  webhook,
+  logs,
+} = {}) {
   const config = loadConfig({
     AWS_REGION: "ap-northeast-1",
     API_HOSTNAME: apiHostname,
@@ -27,8 +33,13 @@ function createWorld({ apiHostname = "api.preview.example.com", previewBaseDomai
   });
   const store = new SqliteStore(":memory:");
   const aws = createFakeAws();
-  const environments = new Environments(store, aws, { ...ENV_OPTIONS, terminationPollIntervalMs: 1 });
-  const app = createApiApp({ config, environments, access: new AccessVerifier(config.access) });
+  const environments = new Environments(store, aws, {
+    ...ENV_OPTIONS,
+    previewBaseDomain,
+    webhook,
+    terminationPollIntervalMs: 1,
+  });
+  const app = createApiApp({ config, environments, access: new AccessVerifier(config.access), logs });
   const origin = `http://${apiHostname}`;
   return {
     config,
@@ -330,4 +341,307 @@ test("config: requires the essential variables and applies defaults", () => {
   const env = (extra) => createWorld({ env: extra }).config.aws.endpointUrl;
   assert.equal(env({ AWS_ENDPOINT_URL: "https://127.0.0.1:9297/" }), "https://127.0.0.1:9297");
   assert.equal(env({ AWS_ENDPOINT_URL: "https://a.example", AWS_ENDPOINT_URL_LAMBDA: "https://b.example" }), "https://b.example");
+});
+
+// --- Metadata, Restart, Runtime Config & Logs ---
+
+test("register: validates metadata and config, trims metadata, and exposes them via /api/envs and /status", async () => {
+  const w = createWorld();
+
+  // Invalid metadata / config cases -> 400
+  for (const body of [
+    { imageIdentifier: "img", metadata: "not-an-object" },
+    { imageIdentifier: "img", metadata: [] },
+    { imageIdentifier: "img", metadata: { unknown: "x" } },
+    { imageIdentifier: "img", metadata: { title: 123 } },
+    { imageIdentifier: "img", metadata: { title: "x".repeat(257) } },
+    { imageIdentifier: "img", metadata: { sourceUrl: "javascript:alert(1)" } },
+    { imageIdentifier: "img", metadata: { sourceUrl: "not-a-url" } },
+    { imageIdentifier: "img", config: [] },
+    { imageIdentifier: "img", config: { "1BAD": "x" } },
+    { imageIdentifier: "img", config: { GOOD: 42 } },
+    { imageIdentifier: "img", config: { NUL_BYTE: "a\u0000b" } },
+    { imageIdentifier: "img", config: { BIG: "x".repeat(4097) } },
+  ]) {
+    assert.equal((await w.api("/api/envs/pr-bad/register", json(body))).status, 400, JSON.stringify(body));
+  }
+
+  // Valid metadata + config
+  const regRes = await w.api(
+    "/api/envs/pr-1/register",
+    json({
+      imageIdentifier: "img-a",
+      metadata: {
+        title: "  Add preview UI  ",
+        branch: "feat/ui",
+        commitSha: "0123456789abcdef",
+        sourceUrl: "https://github.com/org/repo/pull/42",
+        author: "alice",
+        // whitespace-only value is dropped
+      },
+      config: { FEATURE_X: "on", API_URL: "https://api.example" },
+    })
+  );
+  assert.equal(regRes.status, 200);
+
+  const status = await (await w.api("/api/envs/pr-1/status")).json();
+  assert.deepEqual(status.metadata, {
+    title: "Add preview UI",
+    branch: "feat/ui",
+    commitSha: "0123456789abcdef",
+    sourceUrl: "https://github.com/org/repo/pull/42",
+    author: "alice",
+  });
+  assert.deepEqual(status.configKeys, ["API_URL", "FEATURE_X"]);
+
+  const { envs } = await (await w.api("/api/envs")).json();
+  assert.deepEqual(envs[0].metadata, status.metadata);
+  assert.deepEqual(envs[0].configKeys, ["API_URL", "FEATURE_X"]);
+
+  // Whitespace-only metadata collapses to undefined
+  await w.api("/api/envs/pr-2/register", json({ imageIdentifier: "img-b", metadata: { title: "   " } }));
+  assert.equal((await w.store.getEnv("pr-2")).metadata, undefined);
+});
+
+test("restart: returns 404 when unregistered and terminates running MicroVM when registered", async () => {
+  const w = createWorld();
+  assert.equal((await w.api("/api/envs/pr-404/restart", { method: "POST" })).status, 404);
+
+  await w.api("/api/envs/pr-1/register", json({ imageIdentifier: "img-a" }));
+  await w.environments.serve("pr-1", { browserNavigation: false, retryable: true }, async () => ({
+    status: 200,
+    discard() {},
+  }));
+  assert.equal((await w.store.getEnv("pr-1")).microvmId, "mvm-1");
+
+  const res = await w.api("/api/envs/pr-1/restart", { method: "POST" });
+  assert.deepEqual([res.status, await res.json()], [200, { ok: true, envId: "pr-1" }]);
+  assert.deepEqual(w.aws.terminated, ["mvm-1"]);
+  assert.equal((await w.store.getEnv("pr-1")).imageIdentifier, "img-a");
+  assert.equal((await w.store.getEnv("pr-1")).microvmId, undefined);
+});
+
+test("config API: GET and PATCH validate, merge, unset, enforce limits, and terminate active MicroVM", async () => {
+  const w = createWorld();
+  assert.equal((await w.api("/api/envs/pr-404/config")).status, 404);
+  assert.equal(
+    (await w.api("/api/envs/pr-404/config", { ...json({ vars: { A: "1" } }), method: "PATCH" })).status,
+    404
+  );
+  assert.equal((await w.api("/api/envs/pr-1/config", json({ vars: { A: "1" } }))).status, 405);
+
+  await w.api("/api/envs/pr-1/register", json({ imageIdentifier: "img-a", config: { A: "1" } }));
+  assert.deepEqual(await (await w.api("/api/envs/pr-1/config")).json(), { envId: "pr-1", vars: { A: "1" } });
+
+  await w.environments.serve("pr-1", { browserNavigation: false, retryable: true }, async () => ({
+    status: 200,
+    discard() {},
+  }));
+
+  const patchRes = await w.api("/api/envs/pr-1/config", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ vars: { A: null, B: "2" } }),
+  });
+  assert.deepEqual([patchRes.status, await patchRes.json()], [200, { ok: true, envId: "pr-1", vars: { B: "2" } }]);
+  assert.deepEqual(w.aws.terminated, ["mvm-1"]);
+
+  // Validation errors
+  for (const body of [
+    { vars: "bad" },
+    { vars: { "bad-key": "1" } },
+    { vars: { OK: 123 } },
+    { vars: { NUL_BYTE: "a\u0000b" } },
+    { vars: { TOO_LONG: "x".repeat(4097) } },
+    { vars: { BIG: "x".repeat(4096) } },
+    { vars: Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`K_${i}`, "1"])) },
+  ]) {
+    const res = await w.api("/api/envs/pr-1/config", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 400, JSON.stringify(body).slice(0, 80));
+  }
+  assert.deepEqual(await (await w.api("/api/envs/pr-1/config")).json(), { envId: "pr-1", vars: { B: "2" } });
+});
+
+test("destroy notify query param and Admin UI destroy trigger teardown webhooks appropriately", async () => {
+  const delivered = [];
+  const webhook = {
+    async sendDestroyWebhook(payloadJson) {
+      delivered.push(JSON.parse(payloadJson));
+    },
+  };
+  const w = createWorld({ apiHostname: "api.localhost", previewBaseDomain: "localhost", webhook });
+
+  await w.api("/api/envs/pr-1/register", json({ imageIdentifier: "img-1" }));
+  assert.equal((await w.api("/api/envs/pr-1/destroy?notify=maybe", { method: "DELETE" })).status, 400);
+  assert.equal((await w.api("/api/envs/pr-1/destroy?notify=false", { method: "DELETE" })).status, 200);
+  assert.equal(delivered.length, 0);
+
+  await w.api("/api/envs/pr-2/register", json({ imageIdentifier: "img-2" }));
+  assert.equal((await w.api("/api/envs/pr-2/destroy?notify=true", { method: "DELETE" })).status, 200);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].envId, "pr-2");
+  assert.equal(delivered[0].reason, "api");
+
+  await w.api("/api/envs/pr-3/register", json({ imageIdentifier: "img-3", metadata: { branch: "feat/3" } }));
+  const adminRes = await w.request("/admin/envs/pr-3/destroy", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: "http://api.localhost" },
+  });
+  assert.equal(adminRes.status, 303);
+  assert.equal(delivered.length, 2);
+  assert.equal(delivered[1].envId, "pr-3");
+  assert.equal(delivered[1].reason, "admin");
+  assert.deepEqual(delivered[1].metadata, { branch: "feat/3" });
+});
+
+test("Admin UI: renders metadata, CloudWatch link, Restart button, and Config Vars with CSRF protection", async () => {
+  const w = createWorld({
+    apiHostname: "api.localhost",
+    previewBaseDomain: "localhost",
+    env: { ADMIN_LOGS_ENABLED: "true" },
+    logs: { async fetchRecentLogs() { return []; } },
+  });
+
+  await w.environments.register("pr-1", "arn:aws:lambda:ap-northeast-1:123456789012:microvm-image:app-pr-1", "5", {
+    metadata: {
+      title: "Fix <script>xss</script>",
+      branch: "feat/admin-ui",
+      commitSha: "deadbeef1234",
+      sourceUrl: "https://github.com/org/repo/pull/9",
+      author: "alice",
+    },
+    configVars: { SECRET_KEY: "super-secret" },
+  });
+
+  await w.environments.serve("pr-1", { browserNavigation: false, retryable: true }, async () => ({
+    status: 200,
+    discard() {},
+  }));
+
+  // Even if metadata_json in DB were tampered with a javascript: URL, safeHttpUrl omits it from <a href>.
+  await w.store.registerEnv({
+    envId: "pr-xss-url",
+    imageIdentifier: "img-xss",
+    generation: "g1",
+    zombieAt: Date.now() + 60_000,
+    now: Date.now(),
+    cleanupRetryAt: Date.now() + 60_000,
+    metadata: { branch: "feat/safe", sourceUrl: "javascript:alert(1)" },
+  });
+  const xssDetail = await (await w.request("/admin/envs/pr-xss-url")).text();
+  assert.doesNotMatch(xssDetail, /javascript:/);
+
+  const listHtml = await (await w.request("/admin")).text();
+  assert.match(listHtml, /Branch \/ Commit/);
+  assert.match(listHtml, /feat\/admin-ui @ deadbee/);
+  assert.match(listHtml, /https:\/\/github\.com\/org\/repo\/pull\/9/);
+
+  const detailHtml = await (await w.request("/admin/envs/pr-1")).text();
+  assert.match(detailHtml, /Fix &lt;script&gt;xss&lt;\/script&gt;/);
+  assert.doesNotMatch(detailHtml, /<script>xss/);
+  assert.match(detailHtml, /CloudWatch Console/);
+  assert.match(detailHtml, /\$252Faws\$252Flambda-microvms\$252Fapp-pr-1\$3FlogStreamNameFilter\$3Dmvm-1/);
+  assert.match(detailHtml, /\/admin\/envs\/pr-1\/logs/);
+  assert.match(detailHtml, /Restart MicroVM/);
+  assert.match(detailHtml, /Reveal 1 variable/);
+  assert.match(detailHtml, /SECRET_KEY/);
+
+  // CSRF rejects wrong origin on restart and config
+  assert.equal(
+    (
+      await w.request("/admin/envs/pr-1/restart", {
+        method: "POST",
+        headers: { Origin: "http://evil.localhost" },
+      })
+    ).status,
+    403
+  );
+  assert.equal(
+    (
+      await w.request("/admin/envs/pr-1/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: "http://evil.localhost" },
+        body: "key=FOO&value=bar",
+      })
+    ).status,
+    403
+  );
+
+  // Restart with valid origin terminates VM
+  const restartRes = await w.request("/admin/envs/pr-1/restart", {
+    method: "POST",
+    headers: { Origin: "http://api.localhost" },
+  });
+  assert.equal(restartRes.status, 303);
+  assert.equal(restartRes.headers.get("Location"), "/admin/envs/pr-1?notice=Restarted%20pr-1");
+  assert.deepEqual(w.aws.terminated, ["mvm-1"]);
+
+  // Set & unset config var via Admin UI
+  const setRes = await w.request("/admin/envs/pr-1/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: "http://api.localhost" },
+    body: "key=FEATURE_FLAG&value=enabled",
+  });
+  assert.equal(setRes.status, 303);
+  assert.deepEqual(await w.environments.getConfig("pr-1"), { SECRET_KEY: "super-secret", FEATURE_FLAG: "enabled" });
+
+  const unsetRes = await w.request("/admin/envs/pr-1/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: "http://api.localhost" },
+    body: "unset=SECRET_KEY",
+  });
+  assert.equal(unsetRes.status, 303);
+  assert.deepEqual(await w.environments.getConfig("pr-1"), { FEATURE_FLAG: "enabled" });
+});
+
+test("Admin UI: /logs viewer respects ADMIN_LOGS_ENABLED, escapes output, and hides AWS errors", async (t) => {
+  t.mock.method(console, "error", () => {});
+
+  const disabled = createWorld({ apiHostname: "api.localhost", previewBaseDomain: "localhost" });
+  await disabled.environments.register("pr-1", "img-1");
+  assert.equal((await disabled.request("/admin/envs/pr-1/logs")).status, 404);
+
+  let mode = "ok";
+  const calls = [];
+  const enabled = createWorld({
+    apiHostname: "api.localhost",
+    previewBaseDomain: "localhost",
+    env: { ADMIN_LOGS_ENABLED: "true", AWS_LOG_GROUP_PREFIX: "/custom/prefix" },
+    logs: {
+      async fetchRecentLogs(params) {
+        calls.push(params);
+        if (mode === "error") throw new Error("AccessDeniedException: internal-role-arn-secret");
+        return [{ timestamp: 1700000000000, message: "hello <img src=x onerror=alert(1)>", logStreamName: "mvm-1/out" }];
+      },
+    },
+  });
+
+  await enabled.environments.register("pr-1", "arn:aws:lambda:ap-northeast-1:123456789012:microvm-image:svc-pr-1");
+  await enabled.environments.serve("pr-1", { browserNavigation: false, retryable: true }, async () => ({
+    status: 200,
+    discard() {},
+  }));
+
+  const allRes = await enabled.request("/admin/envs/pr-1/logs");
+  assert.equal(allRes.status, 200);
+  const allHtml = await allRes.text();
+  assert.deepEqual(calls[0], { logGroup: "/custom/prefix/svc-pr-1", microvmId: undefined, limit: 200 });
+  assert.match(allHtml, /hello &lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.doesNotMatch(allHtml, /<img src=x/);
+  assert.match(allHtml, /scope=vm/);
+
+  const vmRes = await enabled.request("/admin/envs/pr-1/logs?scope=vm");
+  assert.equal(vmRes.status, 200);
+  assert.deepEqual(calls[1], { logGroup: "/custom/prefix/svc-pr-1", microvmId: "mvm-1", limit: 200 });
+
+  mode = "error";
+  const errRes = await enabled.request("/admin/envs/pr-1/logs");
+  assert.equal(errRes.status, 200);
+  const errHtml = await errRes.text();
+  assert.match(errHtml, /Could not load logs from CloudWatch Logs\./);
+  assert.doesNotMatch(errHtml, /internal-role-arn-secret/);
 });

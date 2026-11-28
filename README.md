@@ -41,7 +41,8 @@ flowchart LR
 - **Cold-Start Loading Page**: When `COLD_START_LOADING_PAGE=true`, browser navigations (`Accept: text/html`) arriving during cold start receive a lightweight auto-reloading `503` page (`Retry-After: 3`) while the MicroVM boots in the background.
 - **Automatic Cleanup**: Environments are destroyed `ZOMBIE_TTL_DAYS` (default: `14`) after their last registration, even if a PR close webhook is missed. Terminations and image deletions that fail are recorded and retried every 10 minutes, including after a restart.
 - **Cloudflare Access Built In**: `hatch` verifies the Access JWT on every request (previews, WebSockets and the Admin UI), so a request that bypasses Cloudflare is rejected as well.
-- **Built-in Admin UI**: Inspect registered environments, MicroVM status, and pending cleanups, or destroy environments manually at `https://<API_HOSTNAME>/admin`.
+- **Built-in Admin UI**: Inspect registered environments, PR metadata, MicroVM status, CloudWatch logs, and pending cleanups; restart MicroVMs, manage runtime Config Vars, or destroy environments manually at `https://<API_HOSTNAME>/admin`.
+- **Runtime Config Vars & Teardown Webhooks**: Inject per-environment overrides via Lambda MicroVMs `runHookPayload` without rebuilding the image, and emit signed `env.destroyed` webhooks when environments are torn down by the Admin UI or idle sweep.
 - **Roles, Not Keys**: AWS credentials come from the standard provider chain, so an instance or task role works without storing long-lived access keys.
 
 ## Quick Start (Local)
@@ -119,6 +120,8 @@ Create an IAM role with [`examples/aws/hatch-role-policy.json`](examples/aws/hat
 }
 ```
 
+If you enable `ADMIN_LOGS_ENABLED=true` to view recent CloudWatch logs inside the Admin UI, also grant `logs:FilterLogEvents` on `arn:aws:logs:<region>:<account>:log-group:/aws/lambda-microvms/*` (or your configured `AWS_LOG_GROUP_PREFIX`).
+
 On a machine that cannot assume a role, set `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` for an IAM user with the same policy instead.
 
 ### 2. Cloudflare Tunnel and Access
@@ -176,10 +179,14 @@ All settings are environment variables (`.env` locally, the container environmen
 | `COLD_START_LOADING_PAGE` | No | `true` | Return auto-reloading HTML (`503`) to browsers while booting |
 | `ZOMBIE_TTL_DAYS` | No | `14` | Days after the last registration before an environment is destroyed automatically |
 | `SWEEP_INTERVAL_SECONDS` | No | `60` | How often expired environments and due cleanup retries are processed |
-| `AWS_ENDPOINT_URL` | No | — | Send AWS API calls to this URL instead of AWS, e.g. a local AWS Emulator (`AWS_ENDPOINT_URL_LAMBDA` takes precedence). Never set this in production |
+| `AWS_ENDPOINT_URL` | No | — | Send AWS API calls to this URL instead of AWS, e.g. a local AWS Emulator (`AWS_ENDPOINT_URL_LAMBDA` takes precedence; `AWS_ENDPOINT_URL_LOGS` overrides CloudWatch Logs). Never set this in production |
 | `AWS_MICROVM_EXECUTION_ROLE_ARN` | No | — | IAM execution role ARN passed to `RunMicrovm` |
 | `AWS_EGRESS_NETWORK_CONNECTORS` | No | — | Comma-separated Egress Network Connector ARNs |
 | `AWS_SHELL_INGRESS` | No | `false` | Set to `true` to start MicroVMs with shell access (see [Shell Access to a MicroVM](#shell-access-to-a-microvm)) |
+| `ADMIN_LOGS_ENABLED` | No | `false` | Set to `true` to enable `/admin/envs/:envId/logs` using CloudWatch `FilterLogEvents` |
+| `AWS_LOG_GROUP_PREFIX` | No | `/aws/lambda-microvms` | CloudWatch log group prefix used for Admin UI links and log fetching |
+| `DESTROY_WEBHOOK_URL` | No | — | HTTP(S) webhook URL notified on Admin UI / idle TTL destroys (or `DELETE /destroy?notify=true`) |
+| `DESTROY_WEBHOOK_SECRET` | No | `CI_WEBHOOK_SECRET` | Shared secret used for the `X-Hatch-Signature-256` HMAC-SHA256 webhook signature |
 | `CF_ACCESS_TEAM_DOMAIN` | For Access | — | Cloudflare Access team domain (e.g. `your-team.cloudflareaccess.com`) |
 | `CF_ACCESS_ADMIN_AUD` | For `/admin` | — | Access Application AUD protecting `<API_HOSTNAME>/admin` (fails closed with `503` if unset) |
 | `CF_ACCESS_AUD` | No | — | Access Application AUD protecting preview subdomains (requires `CF_ACCESS_TEAM_DOMAIN`; previews are open when unset) |
@@ -191,7 +198,7 @@ AWS credentials are resolved by the standard AWS provider chain (instance or tas
 A debugging aid for running commands inside a running preview (`bin/rails console` and the like), built on the shell access of AWS Lambda MicroVMs.
 
 1. Set `AWS_SHELL_INGRESS=true` for `hatch` and restart it.
-2. Restart the MicroVM. Shell access can only be attached when a MicroVM starts, so MicroVMs that were already running stay closed: register the image again (re-run CI), or wait for the rotation that happens every 7 hours 45 minutes.
+2. Restart the MicroVM (`POST /api/envs/<envId>/restart` or the Admin UI **Restart MicroVM** button). Shell access can only be attached when a MicroVM starts, so MicroVMs that were already running stay closed.
 3. Look up `microvmId` in `GET /api/envs/<envId>/status`, select that MicroVM in the Lambda console and choose **Connect**. From the CLI, issue a token with `aws lambda-microvms create-microvm-shell-auth-token --microvm-identifier <microvmId> --expiration-in-minutes 30`.
 4. Inside the shell, enter the application container:
 
@@ -232,6 +239,14 @@ Returns registered environments with their status as recorded by hatch (no AWS c
       "imageIdentifier": "arn:aws:lambda:ap-northeast-1:123456789012:microvm-image:pr-123",
       "imageVersion": "3",
       "microvmId": "...",
+      "metadata": {
+        "title": "Add preview UI",
+        "branch": "feat/ui",
+        "commitSha": "0123456789abcdef",
+        "sourceUrl": "https://github.com/org/repo/pull/123",
+        "author": "alice"
+      },
+      "configKeys": ["FEATURE_FLAG"],
       "registeredAt": "2026-11-20T01:23:45.000Z",
       "updatedAt": "2026-11-24T05:00:00.000Z",
       "createdAt": "2026-11-24T05:01:10.000Z",
@@ -242,7 +257,7 @@ Returns registered environments with their status as recorded by hatch (no AWS c
 }
 ```
 
-`state` is one of `running` (a MicroVM is recorded and within its lifetime; if AWS terminated it early, the next preview request replaces it), `booting` or `idle` (registered, no MicroVM yet). `zombieAt` is when the environment is destroyed automatically unless it is registered again. `cleanupPending` appears when AWS resources are queued for retry.
+`state` is one of `running` (a MicroVM is recorded and within its lifetime; if AWS terminated it early, the next preview request replaces it), `booting` or `idle` (registered, no MicroVM yet). `metadata` and `configKeys` appear when set (`configKeys` lists variable names only, never values). `zombieAt` is when the environment is destroyed automatically unless it is registered again. `cleanupPending` appears when AWS resources or teardown webhooks are queued for retry.
 
 ### Register an Image
 
@@ -250,10 +265,13 @@ Returns registered environments with their status as recorded by hatch (no AWS c
 curl -X POST "https://api.preview.example.com/api/envs/pr-123/register" \
   -H "Content-Type: application/json" \
   -H "X-CI-Secret: $CI_WEBHOOK_SECRET" \
-  -d '{"imageIdentifier":"arn:aws:lambda:ap-northeast-1:123456789012:microvm-image:pr-123"}'
+  -d '{
+    "imageIdentifier": "arn:aws:lambda:ap-northeast-1:123456789012:microvm-image:pr-123",
+    "metadata": { "title": "Add preview UI", "branch": "feat/ui", "commitSha": "01234567", "sourceUrl": "https://github.com/org/repo/pull/123", "author": "alice" }
+  }'
 ```
 
-`imageId` (alias for `imageIdentifier`) and `imageVersion` (optional) are also accepted. Registering again is safe: the previous MicroVM is terminated and the next request boots the new image.
+`imageId` (alias for `imageIdentifier`), `imageVersion`, `metadata` (`title`, `branch`, `commitSha`, `sourceUrl`, `author`), and `config` (initial runtime Config Vars) are optional. Registering again is safe: the previous MicroVM is terminated, existing runtime Config Vars are preserved when `config` is omitted, and the next request boots the new image.
 
 ### Check Status
 
@@ -262,6 +280,31 @@ curl "https://api.preview.example.com/api/envs/pr-123/status" \
   -H "X-CI-Secret: $CI_WEBHOOK_SECRET"
 ```
 
+Includes `metadata` and `configKeys` when present.
+
+### Restart a MicroVM
+
+```bash
+curl -X POST "https://api.preview.example.com/api/envs/pr-123/restart" \
+  -H "X-CI-Secret: $CI_WEBHOOK_SECRET"
+```
+
+Terminates the running MicroVM (if any) without changing the registered image or Config Vars; the next request boots a fresh MicroVM. Returns `404` if the environment is not registered.
+
+### Runtime Config Vars
+
+```bash
+curl "https://api.preview.example.com/api/envs/pr-123/config" \
+  -H "X-CI-Secret: $CI_WEBHOOK_SECRET"
+
+curl -X PATCH "https://api.preview.example.com/api/envs/pr-123/config" \
+  -H "Content-Type: application/json" \
+  -H "X-CI-Secret: $CI_WEBHOOK_SECRET" \
+  -d '{"vars":{"FEATURE_FLAG":"true","OLD_VAR":null}}'
+```
+
+`PATCH` merges `vars` (`null` removes a key), bumps the environment generation, and terminates any running MicroVM. When non-empty, the next `RunMicrovm` call receives `runHookPayload` containing `{"env":{"HATCH_ENV_ID":"pr-123","HATCH_PREVIEW_URL":"https://pr-123.preview.example.com/",...}}` (max 50 keys, 4,096 bytes serialized), so Config Vars apply without rebuilding the MicroVM image. See [`examples/github-actions/scripts/hatch-run-hook.mjs`](examples/github-actions/scripts/hatch-run-hook.mjs) for a zero-dependency `/run` hook wrapper that consumes `runHookPayload` before starting your app.
+
 ### Destroy an Environment
 
 ```bash
@@ -269,7 +312,9 @@ curl -X DELETE "https://api.preview.example.com/api/envs/pr-123/destroy" \
   -H "X-CI-Secret: $CI_WEBHOOK_SECRET"
 ```
 
-Terminates the running MicroVM, deletes the image, and removes the environment. Returns `502` with the leftovers in `cleanupPending` if any AWS cleanup call fails; they are retried automatically every 10 minutes. Destroying an unknown environment succeeds.
+Terminates the running MicroVM, deletes the image, and removes the environment. Returns `502` with the leftovers in `cleanupPending` if any AWS cleanup call or teardown webhook fails; they are retried automatically every 10 minutes. Destroying an unknown environment succeeds.
+
+When `DESTROY_WEBHOOK_URL` is configured, `hatch` emits a signed `POST` (`X-Hatch-Event: env.destroyed`, `X-Hatch-Timestamp`, `X-Hatch-Signature-256: sha256=<hmac-sha256("${timestamp}.${body}", secret)>`) when an environment is destroyed via the Admin UI (`reason: "admin"`), idle TTL sweep (`reason: "zombie"`), or `DELETE /destroy?notify=true` (`reason: "api"`). Plain `DELETE /destroy` skips the webhook unless `?notify=true` is passed.
 
 ## CI Integration (GitHub Actions)
 
@@ -277,26 +322,26 @@ Example workflows for your application repository are provided in [`examples/git
 
 | Workflow | Trigger | Purpose |
 | :--- | :--- | :--- |
-| [`preview-deploy.yml`](examples/github-actions/preview-deploy.yml) | PR open / update | Push app image to ECR → create & seed PR DB → build/update MicroVM image → register with `hatch` → prune old versions → comment preview URL on PR |
-| [`preview-cleanup.yml`](examples/github-actions/preview-cleanup.yml) | PR close | Destroy environment via `hatch` → drop PR DB → delete ECR tag & S3 build artifacts |
+| [`preview-deploy.yml`](examples/github-actions/preview-deploy.yml) | PR open / update / label | Create GitHub Deployment → push app image to ECR → set up/migrate PR DB → build/update MicroVM image → register image + PR metadata with `hatch` → prune old versions → comment preview URL & update Deployment status |
+| [`preview-cleanup.yml`](examples/github-actions/preview-cleanup.yml) | PR close / unlabel / manual | Destroy environment via `hatch` → drop PR DB → delete ECR tag & S3 build artifacts → mark GitHub Deployments `inactive` |
 | [`preview-sweep.yml`](examples/github-actions/preview-sweep.yml) | Daily / manual | Clean up leftover DBs and MicroVM images for closed PRs |
 
 ### Image Strategy
 
 - **Container images (ECR)**: Pushed with tag `pr-<number>-<branch>` (invalid characters replaced with `-`), overwriting the same tag on subsequent pushes. Untagged images are expired by the ECR lifecycle policy ([`examples/aws/ecr-lifecycle-policy.json`](examples/aws/ecr-lifecycle-policy.json)). Use a dedicated ECR repository for previews.
-- **MicroVM images**: One image per PR (`preview-pr-<number>`), adding a new version via `update-microvm-image` on each push. This keeps image count proportional to open PRs (limit: 100/region) while keeping only the latest 2 versions (limit: 50/image; the previous version is retained briefly in case a terminating MicroVM still references it).
+- **MicroVM images**: One image per PR (`preview-pr-<number>`), adding a new version via `update-microvm-image` on each push. This keeps image count proportional to open PRs (limit: 100/region) while keeping only the latest 2 versions (limit: 50/image; the previous version is retained briefly in case a terminating MicroVM still references it). Set `PREVIEW_REQUIRED_LABEL` (e.g. `preview`) to build previews opt-in by PR label and stay well below the 100-image regional quota; removing that label triggers `preview-cleanup.yml` automatically, and `preview-cleanup.yml` also supports `workflow_dispatch` with a `pr_number` input.
 - Re-registering the same ARN in `hatch` terminates the old MicroVM so the next request boots the newest version.
 - MicroVMs run on `arm64`, so container images are built for `arm64`. The MicroVM Dockerfile pins the app image by digest (`FROM`) and adds a small metadata file via `COPY` (adding a layer avoids `An unknown error occurred.` on OCI-format images pushed by `docker buildx`).
 
 ### Database Setup & Cleanup
 
-- `PREVIEW_DB_SETUP_COMMAND` (default: `bin/rails db:prepare`) runs against the built container image and must be idempotent. The GitHub runner must be able to reach the database (use a self-hosted runner or an ECS one-off task if the DB is in a private VPC).
+- By default, `PREVIEW_DB_SETUP_COMMAND` (default: `bin/rails db:prepare`) runs against the built container image and must be idempotent. If you want separate first-boot creation/seeding vs. subsequent migration commands, set `PREVIEW_DB_POSTDEPLOY_COMMAND` (runs when the PR database does not exist yet) and/or `PREVIEW_DB_RELEASE_COMMAND` (runs when it already exists; default `bin/rails db:migrate`). The GitHub runner must be able to reach the database (use a self-hosted runner or an ECS one-off task if the DB is in a private VPC).
 - To let MicroVMs reach a VPC database, create an egress Network Connector and set `PREVIEW_EGRESS_CONNECTOR` (at image build time) and `AWS_EGRESS_NETWORK_CONNECTORS` in `hatch` (at runtime).
 - `preview-sweep.yml` runs daily to clean up databases and MicroVM images that remain if `preview-cleanup.yml` fails or an environment is destroyed via `ZOMBIE_TTL_DAYS` / the Admin UI.
 
 ### Setup
 
-1. Copy the 3 workflows into `.github/workflows/` and `examples/github-actions/scripts/*.sh` into `.github/hatch/` in your application repository.
+1. Copy the 3 workflows into `.github/workflows/` and `examples/github-actions/scripts/*.sh` (plus `hatch-run-hook.mjs` if using runtime Config Vars) into `.github/hatch/` in your application repository.
 2. Provision the required AWS resources using the example policies in [`examples/aws/`](examples/aws/):
    - Dedicated ECR repository (`ecr-lifecycle-policy.json`)
    - S3 bucket for build artifacts (`s3-lifecycle-configuration.json`, expires artifacts after 7 days)
@@ -313,7 +358,10 @@ Example workflows for your application repository are provided in [`examples/git
 | `PREVIEW_BUILD_ROLE_ARN` | vars | `arn:aws:iam::123456789012:role/app-preview-microvm-build` |
 | `HATCH_API_BASE_URL` | vars | `https://api.preview.example.com` |
 | `PREVIEW_BASE_DOMAIN` | vars | `preview.example.com` |
+| `PREVIEW_REQUIRED_LABEL` | vars (optional) | `preview` (opt-in preview deploys by label) |
 | `PREVIEW_DB_SETUP_COMMAND` | vars (optional) | `bin/rails db:prepare` |
+| `PREVIEW_DB_POSTDEPLOY_COMMAND` | vars (optional) | `bin/rails db:prepare db:seed` |
+| `PREVIEW_DB_RELEASE_COMMAND` | vars (optional) | `bin/rails db:migrate` |
 | `PREVIEW_EGRESS_CONNECTOR` | vars (optional) | ARN of your egress Network Connector |
 | `CI_WEBHOOK_SECRET` | secrets | Same value as `CI_WEBHOOK_SECRET` in `hatch` |
 | `PREVIEW_DATABASE_URL_BASE` | secrets | `postgres://user:pass@db.example.internal:5432` (without DB name) |

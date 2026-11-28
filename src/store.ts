@@ -1,23 +1,35 @@
+export interface EnvMetadata {
+  title?: string;
+  branch?: string;
+  commitSha?: string;
+  sourceUrl?: string;
+  author?: string;
+}
+
+export type DestroyReason = "api" | "admin" | "zombie";
+
 export interface EnvRecord {
   envId: string;
   imageIdentifier: string;
   imageVersion?: string;
-  /** Changes on every registration; a boot that started under an older generation is discarded. */
+  /** Changes on every registration or VM reset; a boot that started under an older generation is discarded. */
   generation: string;
   /** Idle environments are destroyed after this time (epoch ms). */
   zombieAt: number;
   microvmId?: string;
   endpointUrl?: string;
   vmCreatedAt?: number;
+  metadata?: EnvMetadata;
+  configVars?: Record<string, string>;
   /** First registration (epoch ms). */
   registeredAt: number;
   /** Latest registration (epoch ms). */
   updatedAt: number;
 }
 
-export type CleanupKind = "microvm" | "image";
+export type CleanupKind = "microvm" | "image" | "webhook";
 
-/** An AWS resource that still has to be terminated or deleted. */
+/** An AWS resource or webhook delivery that still has to be completed. */
 export interface CleanupRecord {
   envId: string;
   kind: CleanupKind;
@@ -33,12 +45,52 @@ export interface RegisterEnvParams {
   zombieAt: number;
   now: number;
   cleanupRetryAt: number;
+  metadata?: EnvMetadata;
+  configVars?: Record<string, string>;
 }
 
 export interface VmRecord {
   microvmId: string;
   endpointUrl: string;
   createdAt: number;
+}
+
+export interface DestroyEnvOptions {
+  enqueueWebhook?: {
+    reason: DestroyReason;
+    destroyedAt: number;
+  };
+}
+
+export function applyConfigPatch(
+  current: Record<string, string> | undefined,
+  patch: Record<string, string | null>
+): Record<string, string> {
+  const next: Record<string, string> = { ...(current ?? {}) };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === null) {
+      delete next[key];
+    } else {
+      next[key] = value;
+    }
+  }
+  return next;
+}
+
+export function buildDestroyWebhookPayload(
+  envId: string,
+  current: Pick<EnvRecord, "imageIdentifier" | "imageVersion" | "metadata">,
+  enqueueWebhook: { reason: DestroyReason; destroyedAt: number }
+): string {
+  return JSON.stringify({
+    event: "env.destroyed",
+    envId,
+    reason: enqueueWebhook.reason,
+    destroyedAt: new Date(enqueueWebhook.destroyedAt).toISOString(),
+    imageIdentifier: current.imageIdentifier,
+    ...(current.imageVersion ? { imageVersion: current.imageVersion } : {}),
+    ...(current.metadata ? { metadata: current.metadata } : {}),
+  });
 }
 
 /**
@@ -73,15 +125,33 @@ export interface Store {
   clearVm(envId: string, microvmId: string): Promise<void>;
 
   /**
-   * Remove an environment and queue its MicroVM and image for deletion.
+   * Reset the running MicroVM and bump generation so the next request boots a fresh VM.
+   * Returns undefined when the environment is not registered.
+   */
+  resetVm(envId: string, generation: string, cleanupRetryAt: number): Promise<{ previousMicrovmId?: string } | undefined>;
+
+  /**
+   * Merge runtime config var overrides, bump generation, and clear any running MicroVM.
+   * Returns undefined when the environment is not registered.
+   */
+  patchConfigVars(
+    envId: string,
+    patch: Record<string, string | null>,
+    generation: string,
+    now: number,
+    cleanupRetryAt: number
+  ): Promise<{ configVars: Record<string, string>; previousMicrovmId?: string } | undefined>;
+
+  /**
+   * Remove an environment and queue its MicroVM, image, and optional teardown webhook.
    * Resolves with false when the environment was not registered.
    */
-  destroyEnv(envId: string, cleanupRetryAt: number): Promise<boolean>;
+  destroyEnv(envId: string, cleanupRetryAt: number, options?: DestroyEnvOptions): Promise<boolean>;
 
   /** Queue a resource for deletion (keeps the existing retry time if it is already queued). */
   enqueueCleanup(envId: string, kind: CleanupKind, resourceId: string, retryAt: number): Promise<void>;
 
-  /** Pending deletions of one environment: MicroVMs first, then images, each in the order queued. */
+  /** Pending deletions of one environment: MicroVMs first, then images, then webhooks, each in the order queued. */
   listCleanups(envId: string): Promise<CleanupRecord[]>;
 
   removeCleanup(envId: string, kind: CleanupKind, resourceId: string): Promise<void>;

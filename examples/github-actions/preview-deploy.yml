@@ -9,14 +9,16 @@
 # Required configuration (see README "CI Integration"):
 #   vars:    AWS_REGION, PREVIEW_CI_ROLE_ARN, PREVIEW_ECR_REPOSITORY, PREVIEW_ARTIFACT_BUCKET,
 #            PREVIEW_BUILD_ROLE_ARN, HATCH_API_BASE_URL, PREVIEW_BASE_DOMAIN,
-#            PREVIEW_DB_SETUP_COMMAND (optional, default: bin/rails db:prepare), PREVIEW_EGRESS_CONNECTOR (optional)
+#            PREVIEW_DB_SETUP_COMMAND (optional, default: bin/rails db:prepare),
+#            PREVIEW_DB_POSTDEPLOY_COMMAND (optional), PREVIEW_DB_RELEASE_COMMAND (optional),
+#            PREVIEW_EGRESS_CONNECTOR (optional), PREVIEW_REQUIRED_LABEL (optional)
 #   secrets: CI_WEBHOOK_SECRET, PREVIEW_DATABASE_URL_BASE (e.g. postgres://user:pass@db.example.internal:5432)
 #   files:   Copy examples/github-actions/scripts/*.sh to .github/hatch/
 name: Deploy PR Preview
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, labeled]
 
 # Serialize deploy and cleanup for the same PR
 concurrency:
@@ -27,11 +29,20 @@ permissions:
   id-token: write # AWS OIDC authentication
   contents: read
   pull-requests: write # PR preview URL comment
+  deployments: write # GitHub Deployments status
 
 jobs:
   deploy:
-    # Skip PRs from forks since secrets are not available
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    # Skip PRs from forks since secrets are not available.
+    # When PREVIEW_REQUIRED_LABEL is unset, skip `labeled` events so unrelated labels do not rebuild.
+    # When PREVIEW_REQUIRED_LABEL is set, only deploy PRs carrying that label.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository && (
+        vars.PREVIEW_REQUIRED_LABEL == '' && github.event.action != 'labeled' ||
+        vars.PREVIEW_REQUIRED_LABEL != '' &&
+          contains(github.event.pull_request.labels.*.name, vars.PREVIEW_REQUIRED_LABEL) &&
+          (github.event.action != 'labeled' || github.event.label.name == vars.PREVIEW_REQUIRED_LABEL)
+      )
     # MicroVMs require arm64
     runs-on: ubuntu-24.04-arm
     env:
@@ -41,18 +52,64 @@ jobs:
       DB_NAME: preview_pr_${{ github.event.pull_request.number }}
       HEAD_REF: ${{ github.event.pull_request.head.ref }}
     steps:
+      # Concurrency does not guarantee ordering between deploy and close/unlabel; recheck live PR state and labels.
+      - name: Check if PR should still be deployed
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REQUIRED_LABEL: ${{ vars.PREVIEW_REQUIRED_LABEL }}
+        run: |
+          info="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,labels)"
+          state="$(jq -r '.state' <<<"$info")"
+          if [ "$state" != "OPEN" ]; then
+            echo "PR #${PR_NUMBER} is ${state}; skipping deploy."
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "$REQUIRED_LABEL" ]; then
+            has_label="$(jq -r --arg lbl "$REQUIRED_LABEL" '[.labels[].name] | index($lbl) != null' <<<"$info")"
+            if [ "$has_label" != "true" ]; then
+              echo "PR #${PR_NUMBER} no longer carries label ${REQUIRED_LABEL}; skipping deploy."
+              echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
+        if: steps.pr.outputs.should_deploy == 'true'
+
+      - name: Create GitHub deployment
+        id: deployment
+        if: steps.pr.outputs.should_deploy == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.event.pull_request.head.sha }}
+          LOG_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          deployment_id="$(jq -cn \
+            --arg ref "$REF" \
+            --arg env "preview/${ENV_ID}" \
+            '{ref: $ref, environment: $env, transient_environment: true, auto_merge: false, required_contexts: []}' \
+            | gh api "repos/${GITHUB_REPOSITORY}/deployments" --input - --jq .id)"
+          echo "id=${deployment_id}" >> "$GITHUB_OUTPUT"
+          jq -cn --arg log_url "$LOG_URL" '{state: "in_progress", log_url: $log_url}' \
+            | gh api "repos/${GITHUB_REPOSITORY}/deployments/${deployment_id}/statuses" --input - >/dev/null
 
       - uses: aws-actions/configure-aws-credentials@v4
+        if: steps.pr.outputs.should_deploy == 'true'
         with:
           role-to-assume: ${{ vars.PREVIEW_CI_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
 
       - id: ecr
+        if: steps.pr.outputs.should_deploy == 'true'
         uses: aws-actions/amazon-ecr-login@v2
 
       - name: Build and push the app image (tag = branch name)
         id: image
+        if: steps.pr.outputs.should_deploy == 'true'
         env:
           REPOSITORY: ${{ steps.ecr.outputs.registry }}/${{ vars.PREVIEW_ECR_REPOSITORY }}
         run: |
@@ -68,20 +125,34 @@ jobs:
           echo "pinned=${REPOSITORY}@${digest}" >> "$GITHUB_OUTPUT"
 
       - name: Set up the preview database (create + schema + seed)
+        if: steps.pr.outputs.should_deploy == 'true'
         env:
           DATABASE_URL_BASE: ${{ secrets.PREVIEW_DATABASE_URL_BASE }}
           SETUP_COMMAND: ${{ vars.PREVIEW_DB_SETUP_COMMAND || 'bin/rails db:prepare' }}
+          POSTDEPLOY_COMMAND: ${{ vars.PREVIEW_DB_POSTDEPLOY_COMMAND }}
+          RELEASE_COMMAND: ${{ vars.PREVIEW_DB_RELEASE_COMMAND }}
           APP_IMAGE: ${{ steps.image.outputs.local }}
         run: |
+          cmd="$SETUP_COMMAND"
+          if [ -n "$POSTDEPLOY_COMMAND" ] || [ -n "$RELEASE_COMMAND" ]; then
+            sudo apt-get install -y -qq postgresql-client >/dev/null
+            exists="$(psql "${DATABASE_URL_BASE}/postgres" -Atqc "SELECT 1 FROM pg_database WHERE datname = '${DB_NAME}'")"
+            if [ "$exists" = "1" ]; then
+              cmd="${RELEASE_COMMAND:-bin/rails db:migrate}"
+            else
+              cmd="${POSTDEPLOY_COMMAND:-$SETUP_COMMAND}"
+            fi
+          fi
           # The runner must be able to reach the database (use a self-hosted runner or ECS task if inside a VPC).
           # shellcheck disable=SC2086
           docker run --rm \
             -e DATABASE_URL="${DATABASE_URL_BASE}/${DB_NAME}" \
             -e RAILS_ENV=production -e SECRET_KEY_BASE_DUMMY=1 \
-            "$APP_IMAGE" $SETUP_COMMAND
+            "$APP_IMAGE" $cmd
 
       - name: Build the MicroVM image
         id: microvm
+        if: steps.pr.outputs.should_deploy == 'true'
         env:
           CONTAINER_IMAGE: ${{ steps.image.outputs.pinned }}
           ARTIFACT_BUCKET: ${{ vars.PREVIEW_ARTIFACT_BUCKET }}
@@ -95,23 +166,46 @@ jobs:
           .github/hatch/build-microvm-image.sh
 
       - name: Register to hatch
+        if: steps.pr.outputs.should_deploy == 'true'
         env:
           CI_WEBHOOK_SECRET: ${{ secrets.CI_WEBHOOK_SECRET }}
           API_BASE_URL: ${{ vars.HATCH_API_BASE_URL }}
           IMAGE_ARN: ${{ steps.microvm.outputs.image_arn }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_COMMIT: ${{ github.event.pull_request.head.sha }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
+          payload="$(jq -cn \
+            --arg image "$IMAGE_ARN" \
+            --arg title "$PR_TITLE" \
+            --arg branch "$HEAD_REF" \
+            --arg commitSha "$PR_COMMIT" \
+            --arg sourceUrl "$PR_URL" \
+            --arg author "$PR_AUTHOR" \
+            '{
+              imageIdentifier: $image,
+              metadata: {
+                title: $title[0:256],
+                branch: $branch[0:256],
+                commitSha: $commitSha[0:64],
+                sourceUrl: $sourceUrl[0:512],
+                author: $author[0:128]
+              }
+            }')"
           curl --fail-with-body -sS -X POST "${API_BASE_URL}/api/envs/${ENV_ID}/register" \
             -H "Content-Type: application/json" \
             -H "X-CI-Secret: ${CI_WEBHOOK_SECRET}" \
-            -d "$(jq -cn --arg image "$IMAGE_ARN" '{imageIdentifier: $image}')"
+            -d "$payload"
 
       - name: Prune old MicroVM image versions
-        if: ${{ !cancelled() && steps.microvm.outputs.image_arn != '' }}
+        if: ${{ !cancelled() && steps.pr.outputs.should_deploy == 'true' && steps.microvm.outputs.image_arn != '' }}
         env:
           IMAGE_ARN: ${{ steps.microvm.outputs.image_arn }}
         run: .github/hatch/prune-microvm-image-versions.sh
 
       - name: Comment the preview URL
+        if: steps.pr.outputs.should_deploy == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           URL: https://${{ env.ENV_ID }}.${{ vars.PREVIEW_BASE_DOMAIN }}/
@@ -128,4 +222,23 @@ jobs:
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" -f body="$body" >/dev/null
           else
             gh pr comment "$PR_NUMBER" --body "$body"
+          fi
+
+      - name: Update GitHub deployment status
+        if: always() && steps.deployment.outputs.id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOYMENT_ID: ${{ steps.deployment.outputs.id }}
+          JOB_STATUS: ${{ job.status }}
+          URL: https://${{ env.ENV_ID }}.${{ vars.PREVIEW_BASE_DOMAIN }}/
+          LOG_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$JOB_STATUS" = "success" ]; then
+            jq -cn --arg url "$URL" --arg log_url "$LOG_URL" \
+              '{state: "success", environment_url: $url, log_url: $log_url}' \
+              | gh api "repos/${GITHUB_REPOSITORY}/deployments/${DEPLOYMENT_ID}/statuses" --input - >/dev/null
+          else
+            jq -cn --arg log_url "$LOG_URL" \
+              '{state: "failure", log_url: $log_url}' \
+              | gh api "repos/${GITHUB_REPOSITORY}/deployments/${DEPLOYMENT_ID}/statuses" --input - >/dev/null
           fi

@@ -9,6 +9,9 @@ import {
   MAX_VM_LIFETIME_MS,
   BOOT_FAILURE_BACKOFF_MS,
   CLEANUP_RETRY_DELAY_MS,
+  MAX_RUN_HOOK_PAYLOAD_BYTES,
+  ConfigPayloadTooLargeError,
+  buildRunHookPayload,
 } from "../src/environments.ts";
 
 const ENV_ID = "pr-1";
@@ -1014,4 +1017,148 @@ test("Environments: unknown environments are answered without booting or leaving
   assert.deepEqual(outcome, { kind: "not-registered" });
   assert.deepEqual((await envs.status("pr-404")), { envId: "pr-404", registered: false, booting: false });
   assert.equal(aws.calls.length, 0);
+});
+
+// --- Restart, Runtime Config & Teardown Webhooks ---
+
+test("restart: terminates running MicroVM, clears it, and boots a new MicroVM on next request", async () => {
+  const w = setup();
+  assert.equal(await w.env.restart(), false);
+
+  await w.env.register("img-v1");
+  assert.equal(await w.request("/"), 200);
+  assert.equal((await w.row()).microvmId, "mvm-1");
+
+  assert.equal(await w.env.restart(), true);
+  assert.deepEqual(w.aws.terminated, ["mvm-1"]);
+  assert.equal((await w.row()).microvmId, undefined);
+  assert.equal(await w.pending(), undefined);
+
+  assert.equal(await w.request("/"), 200);
+  assert.equal((await w.row()).microvmId, "mvm-2");
+  assert.equal(w.aws.count("run"), 2);
+});
+
+test("patchConfig and register inject runHookPayload with HATCH_ENV_ID and HATCH_PREVIEW_URL", async () => {
+  const w = setup({ previewBaseDomain: "preview.example.com" });
+  assert.equal(await w.env.getConfig(), undefined);
+  assert.equal(await w.env.patchConfig({ FOO: "bar" }), undefined);
+
+  await w.env.register("img-v1", "1", {
+    metadata: { title: "PR 1", branch: "feat/config" },
+    configVars: { API_URL: "https://staging.example", FEATURE: "on" },
+  });
+  assert.deepEqual(await w.env.getConfig(), { API_URL: "https://staging.example", FEATURE: "on" });
+  const initialStatus = await w.env.status();
+  assert.deepEqual(initialStatus.metadata, { title: "PR 1", branch: "feat/config" });
+  assert.deepEqual(initialStatus.configKeys, ["API_URL", "FEATURE"]);
+
+  assert.equal(await w.request("/"), 200);
+  assert.equal(
+    w.aws.runParams[0].runHookPayload,
+    buildRunHookPayload(ENV_ID, { API_URL: "https://staging.example", FEATURE: "on" }, "preview.example.com")
+  );
+  assert.deepEqual(JSON.parse(w.aws.runParams[0].runHookPayload), {
+    env: {
+      HATCH_ENV_ID: ENV_ID,
+      HATCH_PREVIEW_URL: "https://pr-1.preview.example.com/",
+      API_URL: "https://staging.example",
+      FEATURE: "on",
+    },
+  });
+
+  // Patching terminates current VM, merges vars, and boots next VM with updated payload.
+  const patched = await w.env.patchConfig({ FEATURE: null, DEBUG: "true" });
+  assert.deepEqual(patched, { API_URL: "https://staging.example", DEBUG: "true" });
+  assert.deepEqual(w.aws.terminated, ["mvm-1"]);
+  assert.deepEqual((await w.env.status()).configKeys, ["API_URL", "DEBUG"]);
+
+  assert.equal(await w.request("/"), 200);
+  assert.deepEqual(JSON.parse(w.aws.runParams[1].runHookPayload), {
+    env: {
+      HATCH_ENV_ID: ENV_ID,
+      HATCH_PREVIEW_URL: "https://pr-1.preview.example.com/",
+      API_URL: "https://staging.example",
+      DEBUG: "true",
+    },
+  });
+
+  // Clearing all config vars omits runHookPayload on subsequent boot.
+  await w.env.patchConfig({ API_URL: null, DEBUG: null });
+  assert.equal((await w.env.status()).configKeys, undefined);
+  assert.equal(await w.request("/"), 200);
+  assert.equal(w.aws.runParams[2].runHookPayload, undefined);
+});
+
+test("register and patchConfig reject config payloads exceeding 4096 bytes", async () => {
+  const w = setup({ previewBaseDomain: "preview.example.com" });
+  const huge = "x".repeat(MAX_RUN_HOOK_PAYLOAD_BYTES);
+
+  await assert.rejects(
+    w.env.register("img-v1", undefined, { configVars: { BIG: huge } }),
+    ConfigPayloadTooLargeError
+  );
+  assert.equal(await w.row(), undefined);
+
+  await w.env.register("img-v1", undefined, { configVars: { SMALL: "ok" } });
+  await assert.rejects(w.env.patchConfig({ BIG: huge }), ConfigPayloadTooLargeError);
+  assert.deepEqual(await w.env.getConfig(), { SMALL: "ok" });
+});
+
+test("destroy: teardown webhook fires on admin/zombie destroy, skips api by default, and retries on failure", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const delivered = [];
+  let failNext = false;
+  const webhook = {
+    async sendDestroyWebhook(payloadJson) {
+      if (failNext) throw new Error("webhook endpoint 500");
+      delivered.push(JSON.parse(payloadJson));
+    },
+  };
+
+  const w = setup({ webhook });
+
+  // API destroy skips webhook by default.
+  await w.env.register("img-api");
+  await w.env.destroy({ reason: "api" });
+  assert.equal(delivered.length, 0);
+
+  // API destroy with notifyWebhook: true sends webhook.
+  await w.env.register("img-api-notify");
+  await w.env.destroy({ reason: "api", notifyWebhook: true });
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].reason, "api");
+
+  // Admin destroy sends webhook with metadata.
+  await w.env.register("img-admin", "4", { metadata: { title: "Admin PR", author: "bob" } });
+  await w.env.destroy({ reason: "admin" });
+  assert.equal(delivered.length, 2);
+  assert.equal(delivered[1].event, "env.destroyed");
+  assert.equal(delivered[1].envId, ENV_ID);
+  assert.equal(delivered[1].reason, "admin");
+  assert.equal(delivered[1].imageIdentifier, "img-admin");
+  assert.equal(delivered[1].imageVersion, "4");
+  assert.deepEqual(delivered[1].metadata, { title: "Admin PR", author: "bob" });
+
+  // Zombie sweep queues webhook and retries via CleanupIncompleteError / next sweep when delivery fails.
+  await w.env.register("img-zombie");
+  failNext = true;
+  const remaining = await w.env.sweep(Date.now() + 15 * DAY_MS);
+  assert.deepEqual(remaining, { microvmIds: [], imageIdentifiers: [], webhooks: 1 });
+  assert.deepEqual((await w.env.status()).cleanupPending, { microvmIds: [], imageIdentifiers: [], webhooks: 1 });
+
+  failNext = false;
+  assert.equal(await w.env.sweep(Date.now() + 15 * DAY_MS + CLEANUP_RETRY_DELAY_MS + 1), null);
+  assert.equal(delivered.length, 3);
+  assert.equal(delivered[2].reason, "zombie");
+  assert.equal(await w.pending(), undefined);
+
+  // Explicit destroy with failing webhook throws CleanupIncompleteError with webhooks count.
+  await w.env.register("img-fail-destroy");
+  failNext = true;
+  await assert.rejects(w.env.destroy({ reason: "admin" }), (err) => {
+    assert.equal(err.name, "CleanupIncompleteError");
+    assert.deepEqual(err.pending, { microvmIds: [], imageIdentifiers: [], webhooks: 1 });
+    return true;
+  });
 });
