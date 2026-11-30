@@ -95,6 +95,8 @@ To point a running `hatch` at the emulator yourself, set `AWS_ENDPOINT_URL` (see
 - **A persistent local disk** for the SQLite file (`DATABASE_PATH`, `/data/hatch.db` in the container image). Use a volume on the machine's own disk (e.g. EBS), not a network file system such as EFS or NFS: SQLite's locking is not reliable there. No disk is needed when the state is kept in PostgreSQL.
 - **A TLS-terminating proxy in front** that forwards `API_HOSTNAME` and `*.PREVIEW_BASE_DOMAIN` to it over HTTP.
 
+A container image for `linux/amd64` and `linux/arm64` is published to `ghcr.io/kiyo-e/hatch-server` by [`publish.yml`](.github/workflows/publish.yml): `sha-<commit>` for every push to `main`, and the version for tags named `v1.2.3`. Pin one of those rather than `main` or `latest`.
+
 The steps below use an AWS instance with a Cloudflare Tunnel, as in [`examples/deploy/`](examples/deploy/).
 
 ### 1. AWS IAM Permissions

@@ -95,6 +95,8 @@ test/emulator/with-emulator.sh npm run test:emulator    # aws-emulator を入れ
 - **永続するローカルディスク**: SQLite ファイル（`DATABASE_PATH`。コンテナイメージでは `/data/hatch.db`）を置きます。EFS や NFS などのネットワークファイルシステムでは SQLite のロックが正しく働かないため、マシン自身のディスク（EBS など）上のボリュームを使ってください。状態を PostgreSQL に置く場合、ディスクは要りません。
 - **TLS を終端する前段のプロキシ**: `API_HOSTNAME` と `*.PREVIEW_BASE_DOMAIN` を HTTP で `hatch` に転送します。
 
+コンテナイメージ（`linux/amd64` と `linux/arm64`）は、[`publish.yml`](.github/workflows/publish.yml) が `ghcr.io/kiyo-e/hatch-server` に公開します。`main` への push ごとに `sha-<コミット>`、`v1.2.3` 形式のタグではそのバージョンが付きます。デプロイでは `main` や `latest` ではなく、これらのどちらかを指定してください。
+
 以下は、AWS のインスタンスと Cloudflare Tunnel を使う場合の手順です（[`examples/deploy/`](examples/deploy/)）。
 
 ### 1. AWS IAM ポリシーの設定
