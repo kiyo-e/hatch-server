@@ -61,20 +61,14 @@ inspect_container_config() {
     image_id="imageTag=latest"
   fi
 
-  local media_types=(
-    "application/vnd.oci.image.manifest.v1+json"
-    "application/vnd.docker.distribution.manifest.v2+json"
-    "application/vnd.oci.image.index.v1+json"
-    "application/vnd.docker.distribution.manifest.list.v2+json"
-  )
   local manifest
   manifest="$(aws ecr batch-get-image --repository-name "$repo" --image-ids "$image_id" \
-    --accepted-media-types "${media_types[@]}" --query 'images[0].imageManifest' --output text)"
+    --query 'images[0].imageManifest' --output text)"
   if jq -e '.manifests != null' >/dev/null 2>&1 <<<"$manifest"; then
     local child_digest
     child_digest="$(jq -r '(.manifests[] | select(.platform.architecture == "arm64" and .platform.os == "linux") | .digest) // .manifests[0].digest' <<<"$manifest" | head -n 1)"
     manifest="$(aws ecr batch-get-image --repository-name "$repo" --image-ids "imageDigest=${child_digest}" \
-      --accepted-media-types "${media_types[@]}" --query 'images[0].imageManifest' --output text)"
+      --query 'images[0].imageManifest' --output text)"
   fi
   local config_digest config_url
   config_digest="$(jq -r '.config.digest' <<<"$manifest")"
@@ -93,13 +87,8 @@ if [ "$WRAP_RUN_HOOK" = "true" ]; then
   img_cfg="$(inspect_container_config)"
   orig_user="$(jq -r '(.User // .user // "")' <<<"$img_cfg" | tr -d '\r\n')"
   orig_workdir="$(jq -r '(.WorkingDir // .workingDir // "")' <<<"$img_cfg" | tr -d '\r\n')"
-  combined_argv="$(jq -c '
-    ((.Entrypoint // .entrypoint) // []) as $ep |
-    ((.Cmd // .cmd) // []) as $cmd |
-    if ($ep | length) == 3 and $ep[0] == "/bin/sh" and $ep[1] == "-c" then $ep
-    else ($ep + $cmd)
-    end
-  ' <<<"$img_cfg")"
+  has_base_env="$(jq -r '((.Env // .env) // []) | any(.[]; tostring | startswith("ENV="))' <<<"$img_cfg")"
+  combined_argv="$(jq -c '((.Entrypoint // .entrypoint) // []) + ((.Cmd // .cmd) // [])' <<<"$img_cfg")"
 
   if [ "$combined_argv" = "[]" ]; then
     echo "::error::Cannot wrap ${CONTAINER_IMAGE}: base image defines neither ENTRYPOINT nor CMD." >&2
@@ -153,7 +142,9 @@ EOF
     printf 'USER root\n'
     printf 'COPY hatch-image.txt /etc/hatch-image.txt\n'
     printf 'COPY hatch-run-hook hatch-run-hook.mjs hatch-run-hook.rb hatch-env.sh hatch-exec /opt/hatch/\n'
-    printf 'RUN mkdir -p /usr/local/bin /etc/profile.d && \\\n'
+    printf 'RUN (command -v node >/dev/null 2>&1 || command -v ruby >/dev/null 2>&1 || \\\n'
+    printf '      { echo "hatch-run-hook requires node or ruby in the base image (set WRAP_RUN_HOOK=false to opt out)" >&2; exit 1; }) && \\\n'
+    printf '    mkdir -p /usr/local/bin /etc/profile.d && \\\n'
     printf '    chmod 0755 /opt/hatch/hatch-run-hook /opt/hatch/hatch-run-hook.mjs /opt/hatch/hatch-run-hook.rb /opt/hatch/hatch-exec && \\\n'
     printf '    cp /opt/hatch/hatch-exec /usr/local/bin/hatch-exec && \\\n'
     printf '    cp /opt/hatch/hatch-env.sh /etc/profile.d/hatch-env.sh && \\\n'
@@ -161,10 +152,15 @@ EOF
     printf '    if [ -f /etc/bash.bashrc ] && ! grep -q "hatch-env.sh" /etc/bash.bashrc; then \\\n'
     printf '      printf "\\n[ -r /etc/profile.d/hatch-env.sh ] && . /etc/profile.d/hatch-env.sh\\n" >> /etc/bash.bashrc; \\\n'
     printf '    fi\n'
+    env_pairs=()
+    if [ "$has_base_env" != "true" ]; then
+      env_pairs+=("ENV=/etc/profile.d/hatch-env.sh")
+    fi
     if [ -n "$orig_workdir" ]; then
-      printf 'ENV ENV=/etc/profile.d/hatch-env.sh HATCH_WORKDIR=%s\n' "$(jq -cn --arg wd "$orig_workdir" '$wd')"
-    else
-      printf 'ENV ENV=/etc/profile.d/hatch-env.sh\n'
+      env_pairs+=("HATCH_WORKDIR=$(jq -cn --arg wd "$orig_workdir" '$wd')")
+    fi
+    if [ "${#env_pairs[@]}" -gt 0 ]; then
+      printf 'ENV %s\n' "${env_pairs[*]}"
     fi
     if [ -n "$orig_user" ]; then
       printf 'USER %s\n' "$orig_user"

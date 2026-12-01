@@ -156,9 +156,12 @@ jobs:
             -H "X-CI-Secret: ${CI_WEBHOOK_SECRET}" \
             "${API_BASE_URL}/api/envs/${ENV_ID}/config")"
           if [ "$cfg_status" = "200" ]; then
-            echo "config_exists=true" >> "$GITHUB_OUTPUT"
+            has_db_url="$(jq -r '(.vars // {}) | has("DATABASE_URL")' "$cfg_file")"
+            echo "env_exists=true" >> "$GITHUB_OUTPUT"
+            echo "has_database_url=${has_db_url}" >> "$GITHUB_OUTPUT"
           elif [ "$cfg_status" = "404" ]; then
-            echo "config_exists=false" >> "$GITHUB_OUTPUT"
+            echo "env_exists=false" >> "$GITHUB_OUTPUT"
+            echo "has_database_url=false" >> "$GITHUB_OUTPUT"
           else
             echo "::error::Failed to fetch runtime Config Vars from hatch (HTTP ${cfg_status})" >&2
             cat "$cfg_file" >&2 || true
@@ -166,17 +169,18 @@ jobs:
           fi
 
           # Pass Config Vars via `-e KEY` from an isolated subshell so multiline values work and secrets stay out of process args.
+          # Stored DATABASE_URL overrides (if any) take precedence over the default per-PR database URL.
           (
-            export HATCH_ENV_ID="$ENV_ID" HATCH_PREVIEW_URL="$PREVIEW_URL"
-            docker_env_args=(-e HATCH_ENV_ID -e HATCH_PREVIEW_URL)
+            export HATCH_ENV_ID="$ENV_ID" HATCH_PREVIEW_URL="$PREVIEW_URL" DATABASE_URL="${DATABASE_URL_BASE}/${DB_NAME}"
+            docker_env_args=(-e HATCH_ENV_ID -e HATCH_PREVIEW_URL -e DATABASE_URL)
             if [ "$cfg_status" = "200" ]; then
               while IFS= read -r -d '' kv; do
                 key="${kv%%=*}"
                 case "$key" in
-                  PATH|HOME|USER|DOCKER_*|AWS_*|RUNNER_*|DATABASE_URL) continue ;;
+                  PATH|HOME|USER|DOCKER_*|AWS_*|RUNNER_*) continue ;;
                 esac
                 export "$kv"
-                docker_env_args+=(-e "$key")
+                [ "$key" = "DATABASE_URL" ] || docker_env_args+=(-e "$key")
               done < <(jq -j '.vars | to_entries[] | select(.key | test("^[A-Za-z_][A-Za-z0-9_]*$")) | "\(.key)=\(.value)\u0000"' "$cfg_file")
             fi
             rm -f "$cfg_file"
@@ -187,7 +191,6 @@ jobs:
             # shellcheck disable=SC2086
             docker run --rm \
               "${docker_env_args[@]}" \
-              -e DATABASE_URL="${DATABASE_URL_BASE}/${DB_NAME}" \
               -e RAILS_ENV="${RAILS_ENV:-production}" \
               "$APP_IMAGE" $cmd
           )
@@ -224,15 +227,17 @@ jobs:
           API_BASE_URL: ${{ vars.HATCH_API_BASE_URL }}
           IMAGE_ARN: ${{ steps.microvm.outputs.image_arn }}
           DATABASE_URL_BASE: ${{ secrets.PREVIEW_DATABASE_URL_BASE }}
-          CONFIG_EXISTS: ${{ steps.db.outputs.config_exists }}
+          ENV_EXISTS: ${{ steps.db.outputs.env_exists }}
+          HAS_DATABASE_URL: ${{ steps.db.outputs.has_database_url }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_COMMIT: ${{ github.event.pull_request.head.sha }}
           PR_URL: ${{ github.event.pull_request.html_url }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
-          # Seed initial Config Vars (e.g. DATABASE_URL) only on the first deploy for this PR
-          # (when GET /config returned 404). Subsequent deploys omit `config` so overrides edited
-          # via the Admin UI or PATCH /config are preserved.
+          # Seed initial Config Vars (e.g. DATABASE_URL) on the first deploy for this PR (GET /config 404).
+          # For already-registered environments that predate runtime Config Vars (200 without DATABASE_URL),
+          # PATCH DATABASE_URL after registering so existing overrides are preserved.
+          db_url="${DATABASE_URL_BASE}/${DB_NAME}"
           payload="$(jq -cn \
             --arg image "$IMAGE_ARN" \
             --arg title "$PR_TITLE" \
@@ -240,8 +245,8 @@ jobs:
             --arg commitSha "$PR_COMMIT" \
             --arg sourceUrl "$PR_URL" \
             --arg author "$PR_AUTHOR" \
-            --arg dbUrl "${DATABASE_URL_BASE}/${DB_NAME}" \
-            --arg configExists "$CONFIG_EXISTS" \
+            --arg dbUrl "$db_url" \
+            --arg envExists "$ENV_EXISTS" \
             '{
               imageIdentifier: $image,
               metadata: {
@@ -251,11 +256,19 @@ jobs:
                 sourceUrl: $sourceUrl[0:512],
                 author: $author[0:128]
               }
-            } + (if $configExists != "true" then {config: {DATABASE_URL: $dbUrl}} else {} end)')"
+            } + (if $envExists != "true" then {config: {DATABASE_URL: $dbUrl}} else {} end)')"
           curl --fail-with-body -sS -X POST "${API_BASE_URL}/api/envs/${ENV_ID}/register" \
             -H "Content-Type: application/json" \
             -H "X-CI-Secret: ${CI_WEBHOOK_SECRET}" \
             -d "$payload"
+
+          if [ "$ENV_EXISTS" = "true" ] && [ "$HAS_DATABASE_URL" != "true" ]; then
+            patch_payload="$(jq -cn --arg dbUrl "$db_url" '{vars: {DATABASE_URL: $dbUrl}}')"
+            curl --fail-with-body -sS -X PATCH "${API_BASE_URL}/api/envs/${ENV_ID}/config" \
+              -H "Content-Type: application/json" \
+              -H "X-CI-Secret: ${CI_WEBHOOK_SECRET}" \
+              -d "$patch_payload"
+          fi
 
       - name: Prune old MicroVM image versions
         if: ${{ !cancelled() && steps.pr.outputs.should_deploy == 'true' && steps.microvm.outputs.image_arn != '' }}

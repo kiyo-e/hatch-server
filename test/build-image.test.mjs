@@ -64,6 +64,10 @@ if (args[0] === "sts" && args[1] === "get-caller-identity") {
 } else if (args[0] === "s3" && args[1] === "cp") {
   copyFileSync(args[2], stateDir + "/artifact.zip");
 } else if (args[0] === "ecr" && args[1] === "batch-get-image") {
+  if (args.includes("--accepted-media-types")) {
+    console.error("Unexpected --accepted-media-types in batch-get-image:", args);
+    process.exit(3);
+  }
   const idArg = args[args.indexOf("--image-ids") + 1] || "";
   if (idArg.includes("indexdigest")) {
     process.stdout.write(JSON.stringify({
@@ -122,9 +126,7 @@ test("build-microvm-image.sh: wraps Rails image (Entrypoint + Cmd + non-root USE
       ARTIFACT_BUCKET: "preview-artifacts",
       BUILD_ROLE_ARN: "arn:aws:iam::123456789012:role/microvm-build",
       ENVIRONMENT_JSON: JSON.stringify({
-        DATABASE_URL: "postgres://db/preview_pr_42",
         HATCH_ENV_ID: "pr-42",
-        HATCH_RELEASE_COMMAND: "bin/rails db:migrate",
       }),
       GITHUB_SHA: "abcdef1234567",
       GITHUB_OUTPUT: outputFile,
@@ -150,6 +152,7 @@ test("build-microvm-image.sh: wraps Rails image (Entrypoint + Cmd + non-root USE
 
   assert.match(dockerfile, /^FROM 123456789012\.dkr\.ecr\.ap-northeast-1\.amazonaws\.com\/app-preview@sha256:deadbeef/m);
   assert.match(dockerfile, /^USER root$/m);
+  assert.match(dockerfile, /command -v node >\/dev\/null 2>&1 \|\| command -v ruby >\/dev\/null 2>&1/);
   assert.match(dockerfile, /^ENV ENV=\/etc\/profile\.d\/hatch-env\.sh HATCH_WORKDIR="\/rails"$/m);
   assert.match(dockerfile, /^USER 1000:1000$/m);
   assert.match(dockerfile, /^ENTRYPOINT \["\/opt\/hatch\/hatch-run-hook","--"\]$/m);
@@ -169,7 +172,7 @@ test("build-microvm-image.sh: wraps Rails image (Entrypoint + Cmd + non-root USE
   assert.deepEqual(JSON.parse(stdout), { token: "from-config-var", cwd: unpackDir });
 });
 
-test("build-microvm-image.sh: falls back to ECR OCI image index + config blob when image is not in local Docker, and honors WRAP_RUN_HOOK=false", async (t) => {
+test("build-microvm-image.sh: ECR fallback preserves base ENV and 3-element Entrypoint+Cmd, and honors WRAP_RUN_HOOK=false", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "hatch-build-ecr-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -178,7 +181,8 @@ test("build-microvm-image.sh: falls back to ECR OCI image index + config blob wh
     ecrConfigJson: {
       User: "",
       WorkingDir: "/app",
-      Entrypoint: null,
+      Env: ["PATH=/usr/local/bin:/usr/bin:/bin", "ENV=production"],
+      Entrypoint: ["/bin/sh", "-c", 'exec "$0" "$@"'],
       Cmd: ["bundle", "exec", "puma", "-p", "8080"],
     },
   });
@@ -201,7 +205,9 @@ test("build-microvm-image.sh: falls back to ECR OCI image index + config blob wh
   await execFileAsync("unzip", ["-q", join(cli.stateDir, "artifact.zip"), "-d", unpack1]);
   const df1 = await readFile(join(unpack1, "Dockerfile"), "utf8");
   assert.match(df1, /^ENTRYPOINT \["\/opt\/hatch\/hatch-run-hook","--"\]$/m);
-  assert.match(df1, /^CMD \["bundle","exec","puma","-p","8080"\]$/m);
+  assert.match(df1, /^CMD \["\/bin\/sh","-c","exec \\"\$0\\" \\"\$@\\"","bundle","exec","puma","-p","8080"\]$/m);
+  assert.doesNotMatch(df1, /ENV=\/etc\/profile\.d\/hatch-env\.sh/, "Must not overwrite base image ENV=production");
+  assert.match(df1, /^ENV HATCH_WORKDIR="\/app"$/m);
   assert.equal((df1.match(/^USER /gm) || []).length, 1); // Only initial USER root since base User was empty
 
   // WRAP_RUN_HOOK=false omits wrapper and --hooks
