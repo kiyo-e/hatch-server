@@ -8,6 +8,12 @@ import { forwardedHeaders, routePreview, type PreviewDeps } from "./preview.ts";
 /** A MicroVM response that has not been returned to the client yet. */
 interface ProxiedResponse extends UpstreamResult {
   response: Response;
+  /**
+   * The response `fetch` returned. Node cancels the body of a fetch response that has been garbage
+   * collected, and `response` holds only that body: without this reference, an answer that is held
+   * for a while (the app is still starting) can no longer be read or discarded.
+   */
+  upstream: Response | undefined;
 }
 
 function requestHasBody(request: Request): boolean {
@@ -33,7 +39,9 @@ async function forward(request: Request, target: UpstreamTarget): Promise<Proxie
   url.search = incoming.search;
 
   const hasBody = requestHasBody(request);
+  let upstream: Response | undefined;
   const response = await proxy(url, {
+    customFetch: async (upstreamRequest) => (upstream = await fetch(upstreamRequest)),
     method: request.method,
     headers: forwardedHeaders(request.headers, request.headers.get("host") ?? undefined, target),
     body: hasBody ? request.body : undefined,
@@ -46,6 +54,7 @@ async function forward(request: Request, target: UpstreamTarget): Promise<Proxie
   return {
     status: response.status,
     response,
+    upstream,
     discard: () => void response.body?.cancel().catch(() => {}),
   };
 }
