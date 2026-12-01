@@ -431,7 +431,8 @@ test("config API: GET and PATCH validate, merge, unset, enforce limits, and term
   assert.equal((await w.api("/api/envs/pr-1/config", json({ vars: { A: "1" } }))).status, 405);
 
   await w.api("/api/envs/pr-1/register", json({ imageIdentifier: "img-a", config: { A: "1" } }));
-  assert.deepEqual(await (await w.api("/api/envs/pr-1/config")).json(), { envId: "pr-1", vars: { A: "1" } });
+  // Names only: the values are never returned.
+  assert.deepEqual(await (await w.api("/api/envs/pr-1/config")).json(), { envId: "pr-1", keys: ["A"] });
 
   await w.environments.serve("pr-1", { browserNavigation: false, retryable: true }, async () => ({
     status: 200,
@@ -443,7 +444,7 @@ test("config API: GET and PATCH validate, merge, unset, enforce limits, and term
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ vars: { A: null, B: "2" } }),
   });
-  assert.deepEqual([patchRes.status, await patchRes.json()], [200, { ok: true, envId: "pr-1", vars: { B: "2" } }]);
+  assert.deepEqual([patchRes.status, await patchRes.json()], [200, { ok: true, envId: "pr-1", keys: ["B"] }]);
   assert.deepEqual(w.aws.terminated, ["mvm-1"]);
 
   // Validation errors
@@ -463,7 +464,8 @@ test("config API: GET and PATCH validate, merge, unset, enforce limits, and term
     });
     assert.equal(res.status, 400, JSON.stringify(body).slice(0, 80));
   }
-  assert.deepEqual(await (await w.api("/api/envs/pr-1/config")).json(), { envId: "pr-1", vars: { B: "2" } });
+  assert.deepEqual(await (await w.api("/api/envs/pr-1/config")).json(), { envId: "pr-1", keys: ["B"] });
+  assert.deepEqual((await w.store.getEnv("pr-1")).configVars, { B: "2" });
 });
 
 test("destroy notify query param and Admin UI destroy trigger teardown webhooks appropriately", async () => {
@@ -547,8 +549,9 @@ test("Admin UI: renders metadata, CloudWatch link, Restart button, and Config Va
   assert.match(detailHtml, /\$252Faws\$252Flambda-microvms\$252Fapp-pr-1\$3FlogStreamNameFilter\$3Dmvm-1/);
   assert.match(detailHtml, /\/admin\/envs\/pr-1\/logs/);
   assert.match(detailHtml, /Restart MicroVM/);
-  assert.match(detailHtml, /Reveal 1 variable/);
+  // The key is listed, its value is not.
   assert.match(detailHtml, /SECRET_KEY/);
+  assert.doesNotMatch(detailHtml, /super-secret/);
 
   // CSRF rejects wrong origin on restart and config
   assert.equal(
@@ -587,7 +590,7 @@ test("Admin UI: renders metadata, CloudWatch link, Restart button, and Config Va
     body: "key=FEATURE_FLAG&value=enabled",
   });
   assert.equal(setRes.status, 303);
-  assert.deepEqual(await w.environments.getConfig("pr-1"), { SECRET_KEY: "super-secret", FEATURE_FLAG: "enabled" });
+  assert.deepEqual((await w.store.getEnv("pr-1")).configVars, { SECRET_KEY: "super-secret", FEATURE_FLAG: "enabled" });
 
   const unsetRes = await w.request("/admin/envs/pr-1/config", {
     method: "POST",
@@ -595,7 +598,7 @@ test("Admin UI: renders metadata, CloudWatch link, Restart button, and Config Va
     body: "unset=SECRET_KEY",
   });
   assert.equal(unsetRes.status, 303);
-  assert.deepEqual(await w.environments.getConfig("pr-1"), { FEATURE_FLAG: "enabled" });
+  assert.deepEqual((await w.store.getEnv("pr-1")).configVars, { FEATURE_FLAG: "enabled" });
 });
 
 test("Admin UI: /logs viewer respects ADMIN_LOGS_ENABLED, escapes output, and hides AWS errors", async (t) => {

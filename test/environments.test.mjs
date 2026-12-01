@@ -1105,14 +1105,15 @@ test("restart: terminates running MicroVM, clears it, and boots a new MicroVM on
 
 test("patchConfig and register inject runHookPayload with HATCH_ENV_ID and HATCH_PREVIEW_URL", async () => {
   const w = setup({ previewBaseDomain: "preview.example.com" });
-  assert.equal(await w.env.getConfig(), undefined);
+  assert.equal(await w.env.getConfigKeys(), undefined);
   assert.equal(await w.env.patchConfig({ FOO: "bar" }), undefined);
 
   await w.env.register("img-v1", "1", {
     metadata: { title: "PR 1", branch: "feat/config" },
     configVars: { API_URL: "https://staging.example", FEATURE: "on" },
   });
-  assert.deepEqual(await w.env.getConfig(), { API_URL: "https://staging.example", FEATURE: "on" });
+  assert.deepEqual(await w.env.getConfigKeys(), ["API_URL", "FEATURE"]);
+  assert.deepEqual((await w.row()).configVars, { API_URL: "https://staging.example", FEATURE: "on" });
   const initialStatus = await w.env.status();
   assert.deepEqual(initialStatus.metadata, { title: "PR 1", branch: "feat/config" });
   assert.deepEqual(initialStatus.configKeys, ["API_URL", "FEATURE"]);
@@ -1133,7 +1134,7 @@ test("patchConfig and register inject runHookPayload with HATCH_ENV_ID and HATCH
 
   // Patching terminates current VM, merges vars, and boots next VM with updated payload.
   const patched = await w.env.patchConfig({ FEATURE: null, DEBUG: "true" });
-  assert.deepEqual(patched, { API_URL: "https://staging.example", DEBUG: "true" });
+  assert.deepEqual(patched, ["API_URL", "DEBUG"]);
   assert.deepEqual(w.aws.terminated, ["mvm-1"]);
   assert.deepEqual((await w.env.status()).configKeys, ["API_URL", "DEBUG"]);
 
@@ -1200,7 +1201,7 @@ test("register and patchConfig reject config payloads exceeding 4096 bytes", asy
 
   await w.env.register("img-v1", undefined, { configVars: { SMALL: "ok" } });
   await assert.rejects(w.env.patchConfig({ BIG: huge }), ConfigPayloadTooLargeError);
-  assert.deepEqual(await w.env.getConfig(), { SMALL: "ok" });
+  assert.deepEqual((await w.row()).configVars, { SMALL: "ok" });
 });
 
 test("destroy: teardown webhook fires on admin/zombie destroy, skips api by default, and retries on failure", async (t) => {

@@ -307,6 +307,8 @@ curl -X PATCH "https://api.preview.example.com/api/envs/pr-123/config" \
   -d '{"vars":{"FEATURE_FLAG":"true","OLD_VAR":null}}'
 ```
 
+Config Vars の値は書き込み専用です。`GET` は設定済みのキー名だけを返し（`{"envId":"pr-123","keys":["FEATURE_FLAG"]}`）、`PATCH` の応答も同じです。管理画面もキー名を一覧するだけで、値の上書きと削除はできますが、値は表示しません。値が渡るのは MicroVM だけです。
+
 `PATCH` は `vars` をマージし（`null` で削除）、generation を更新して稼働中の MicroVM を終了します。`hatch` はすべての `RunMicrovm` 呼び出しで `{"env":{"HATCH_ENV_ID":"pr-123","HATCH_PREVIEW_URL":"https://pr-123.preview.example.com/",...}}` を `runHookPayload` として渡すため（最大 50 個、4,096 バイトまで）、イメージを作り直さずに Config Vars を実行時設定の唯一の出どころとして扱えます（`/run` フックを持たないイメージとの後方互換のため、ユーザー定義の Config Vars が空のときに限り、AWS がフック未有効の `400` を返した場合のみ payload なしでフォールバックします）。
 
 既定では [`build-microvm-image.sh`](examples/github-actions/scripts/build-microvm-image.sh) がアプリの `Dockerfile` を変更することなくコンテナイメージを自動でラップし、[`examples/github-actions/scripts/hatch-run-hook/`](examples/github-actions/scripts/hatch-run-hook/) からビルドした静的リンク単一バイナリ（Go 製。ベースイメージに Node.js・Ruby・libc すら不要）を組み込んでポート `9000` の `/ready`・`/run` フックを有効化します。`/run` の呼び出しごとにラッパーは次の処理を行います。
@@ -346,7 +348,7 @@ curl -X DELETE "https://api.preview.example.com/api/envs/pr-123/destroy" \
 
 ### DB のセットアップ
 
-既定では、CI 上で `GET /api/envs/:envId/config` から既存の実行時 Config Vars を取得したうえで、ビルドしたアプリのイメージで `PREVIEW_DB_SETUP_COMMAND`（既定 `bin/rails db:prepare`）を実行します。初回作成と以降のマイグレーションでコマンドを分けたい場合は、`PREVIEW_DB_POSTDEPLOY_COMMAND`（DB が未作成のときに実行）および `PREVIEW_DB_RELEASE_COMMAND`（作成済みのときに CI 上で実行、既定 `bin/rails db:migrate`）を設定してください。GitHub のランナーから DB に届く必要があります。届かない場合は、VPC 内のセルフホストランナーや ECS の one-off タスクで実行してください。
+既定では、CI 上で、ビルドしたアプリのイメージで `PREVIEW_DB_SETUP_COMMAND`（既定 `bin/rails db:prepare`）を実行します。このコマンドに渡るのはワークフローが組み立てた `DATABASE_URL` で、`hatch` に設定した Config Vars は渡りません（値を読み出せないため）。初回作成と以降のマイグレーションでコマンドを分けたい場合は、`PREVIEW_DB_POSTDEPLOY_COMMAND`（DB が未作成のときに実行）および `PREVIEW_DB_RELEASE_COMMAND`（作成済みのときに CI 上で実行、既定 `bin/rails db:migrate`）を設定してください。GitHub のランナーから DB に届く必要があります。届かない場合は、VPC 内のセルフホストランナーや ECS の one-off タスクで実行してください。
 
 MicroVM から VPC 内の DB に接続するには、egress の Network Connector を作り、`PREVIEW_EGRESS_CONNECTOR`（イメージのビルド時）と `hatch` の `AWS_EGRESS_NETWORK_CONNECTORS`（実行時）に設定します。
 

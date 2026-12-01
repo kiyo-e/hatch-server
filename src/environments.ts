@@ -364,12 +364,17 @@ export class PreviewEnvironment {
     });
   }
 
-  async getConfig(): Promise<Record<string, string> | undefined> {
+  /**
+   * The names of the Config Vars that are set. Their values are write-only: they go to the MicroVM
+   * and are never handed back, neither by the API nor by the admin UI.
+   */
+  async getConfigKeys(): Promise<string[] | undefined> {
     const env = await this.store.getEnv(this.envId);
-    return env ? (env.configVars ?? {}) : undefined;
+    return env ? Object.keys(env.configVars ?? {}).sort() : undefined;
   }
 
-  async patchConfig(patch: Record<string, string | null>): Promise<Record<string, string> | undefined> {
+  /** Set (string) or remove (null) Config Vars; resolves with the names that are set afterwards. */
+  async patchConfig(patch: Record<string, string | null>): Promise<string[] | undefined> {
     for (const key of Object.keys(patch)) {
       if (!ENV_VAR_KEY_REGEX.test(key)) {
         throw new ConfigValidationError(`Invalid config variable key: ${key}`);
@@ -397,7 +402,7 @@ export class PreviewEnvironment {
       if (result.previousMicrovmId) {
         await this.processCleanups({ microvmIds: [result.previousMicrovmId], imageIdentifiers: [] });
       }
-      return result.configVars;
+      return Object.keys(result.configVars).sort();
     });
   }
 
@@ -1144,11 +1149,11 @@ export class Environments {
     return this.env(envId).restart();
   }
 
-  getConfig(envId: string): Promise<Record<string, string> | undefined> {
-    return this.env(envId).getConfig();
+  getConfigKeys(envId: string): Promise<string[] | undefined> {
+    return this.env(envId).getConfigKeys();
   }
 
-  patchConfig(envId: string, patch: Record<string, string | null>): Promise<Record<string, string> | undefined> {
+  patchConfig(envId: string, patch: Record<string, string | null>): Promise<string[] | undefined> {
     return this.env(envId).patchConfig(patch);
   }
 

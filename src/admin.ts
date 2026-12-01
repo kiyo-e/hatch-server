@@ -211,7 +211,7 @@ function detailPage(
   status: EnvStatus,
   requestUrl: string,
   config: Config,
-  options: { configVars: Record<string, string>; logsEnabled: boolean; notice?: string }
+  options: { configKeys: string[]; logsEnabled: boolean; notice?: string }
 ): Markup {
   const { envId } = status;
   const pending = status.cleanupPending;
@@ -221,7 +221,7 @@ function detailPage(
   const safeSourceUrl = safeHttpUrl(meta?.sourceUrl);
   const logGroup = image ? logGroupForImage(image, config.aws.logGroupPrefix) : undefined;
   const cwUrl = logGroup ? cloudWatchConsoleUrl(config.aws.region, logGroup, status.microvmId) : undefined;
-  const configEntries = Object.entries(options.configVars).sort(([a], [b]) => a.localeCompare(b));
+  const { configKeys } = options;
 
   const body = html`<h1>${envId}</h1>
     <dl>
@@ -269,27 +269,31 @@ function detailPage(
       ? html`<h2>Config Vars</h2>
         <div class="panel">
           <div class="muted">Config Vars (along with <code>HATCH_ENV_ID</code> and <code>HATCH_PREVIEW_URL</code>) are injected via <code>runHookPayload</code> on every boot—applying to the app and shell sessions without rebuilding the image—and changing them restarts any running MicroVM.</div>
-          ${configEntries.length > 0
-            ? html`<details>
-                <summary>Reveal ${configEntries.length} ${configEntries.length === 1 ? "variable" : "variables"}</summary>
-                <div class="table-wrap" style="margin-top: 10px;">
-                  <table>
-                    <thead><tr><th>Key</th><th>Value</th><th></th></tr></thead>
-                    <tbody>
-                      ${configEntries.map(([k, v]) => html`<tr>
-                        <td><code>${k}</code></td>
-                        <td><code>${v}</code></td>
-                        <td>
-                          <form method="post" action="/admin/envs/${envId}/config">
-                            <input type="hidden" name="unset" value="${k}" />
-                            <button type="submit" class="secondary small">Remove</button>
-                          </form>
-                        </td>
-                      </tr>`)}
-                    </tbody>
-                  </table>
-                </div>
-              </details>`
+          <div class="muted" style="margin-top: 6px;">Values are write-only: they can be replaced or removed here, but not read back.</div>
+          ${configKeys.length > 0
+            ? html`<div class="table-wrap" style="margin-top: 10px;">
+                <table>
+                  <thead><tr><th>Key</th><th>New value</th><th></th></tr></thead>
+                  <tbody>
+                    ${configKeys.map((k) => html`<tr>
+                      <td><code>${k}</code></td>
+                      <td>
+                        <form class="config-form" style="margin-top: 0;" method="post" action="/admin/envs/${envId}/config">
+                          <input type="hidden" name="key" value="${k}" />
+                          <input type="text" name="value" placeholder="(hidden)" autocomplete="off" required />
+                          <button type="submit" class="secondary small">Replace</button>
+                        </form>
+                      </td>
+                      <td>
+                        <form method="post" action="/admin/envs/${envId}/config">
+                          <input type="hidden" name="unset" value="${k}" />
+                          <button type="submit" class="secondary small">Remove</button>
+                        </form>
+                      </td>
+                    </tr>`)}
+                  </tbody>
+                </table>
+              </div>`
             : html`<p class="muted" style="margin: 10px 0 0;">No runtime config overrides set.</p>`}
           <form class="config-form" method="post" action="/admin/envs/${envId}/config">
             <input type="text" name="key" placeholder="FEATURE_FLAG" required />
@@ -366,10 +370,10 @@ export function createAdminApp({ config, environments, access, logs }: AdminDeps
     if (!status.registered && !status.cleanupPending) {
       return c.redirect(`/admin?notice=${encodeURIComponent(`${envId} is not registered`)}`, 303);
     }
-    const configVars = status.registered ? ((await environments.getConfig(envId)) ?? {}) : {};
+    const configKeys = status.registered ? ((await environments.getConfigKeys(envId)) ?? []) : [];
     return c.html(
       detailPage(status, c.req.url, config, {
-        configVars,
+        configKeys,
         logsEnabled,
         notice: c.req.query("notice"),
       })

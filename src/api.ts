@@ -236,11 +236,12 @@ export function createApiApp(deps: AdminDeps): Hono {
 
   app.get("/api/envs/:envId/config", async (c) => {
     const envId = c.req.param("envId");
-    const vars = await environments.getConfig(envId);
-    if (!vars) {
+    // Names only: values are write-only and are never returned.
+    const keys = await environments.getConfigKeys(envId);
+    if (!keys) {
       return c.json({ error: "Environment is not registered" }, 404);
     }
-    return c.json({ envId, vars });
+    return c.json({ envId, keys });
   });
 
   app.patch("/api/envs/:envId/config", async (c) => {
@@ -265,7 +266,7 @@ export function createApiApp(deps: AdminDeps): Hono {
       if (!updated) {
         return c.json({ error: "Environment is not registered" }, 404);
       }
-      return c.json({ ok: true, envId, vars: updated });
+      return c.json({ ok: true, envId, keys: updated });
     } catch (err) {
       if (err instanceof ConfigValidationError || err instanceof ConfigPayloadTooLargeError) {
         return c.json({ error: err.message }, 400);
