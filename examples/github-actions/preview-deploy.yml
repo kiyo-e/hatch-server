@@ -190,7 +190,7 @@ jobs:
               while IFS= read -r -d '' kv; do
                 key="${kv%%=*}"
                 case "$key" in
-                  PATH|HOME|USER|SHELL|PWD|OLDPWD|IFS|SHELLOPTS|BASHOPTS|BASH_*|EUID|UID|PPID|RANDOM|SECONDS|LINENO|DOCKER_*|AWS_*|RUNNER_*|DATABASE_URL)
+                  PATH|HOME|USER|SHELL|PWD|OLDPWD|IFS|SHELLOPTS|BASHOPTS|BASH_*|EUID|UID|PPID|RANDOM|SECONDS|LINENO|DOCKER_*|RUNNER_*|DATABASE_URL)
                     continue
                     ;;
                 esac
