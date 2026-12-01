@@ -662,7 +662,9 @@ export class PreviewEnvironment {
 
     // A request that cannot be replayed gets exactly one attempt, whatever comes back.
     if (!request.retryable) {
-      return forward({ endpointUrl: vm.endpointUrl, token, port });
+      const once = await forward({ endpointUrl: vm.endpointUrl, token, port });
+      this.noteAppAnswer(vm, once);
+      return once;
     }
 
     // `unreachable` is set instead of `result` when the endpoint could not be connected to at all.
