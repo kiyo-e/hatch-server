@@ -307,14 +307,13 @@ curl -X PATCH "https://api.preview.example.com/api/envs/pr-123/config" \
   -d '{"vars":{"FEATURE_FLAG":"true","OLD_VAR":null}}'
 ```
 
-`PATCH` merges `vars` (`null` removes a key), bumps the environment generation, and terminates any running MicroVM. When non-empty, the next `RunMicrovm` call receives `runHookPayload` containing `{"env":{"HATCH_ENV_ID":"pr-123","HATCH_PREVIEW_URL":"https://pr-123.preview.example.com/",...}}` (max 50 keys, 4,096 bytes serialized), so Config Vars apply without rebuilding the MicroVM image.
+`PATCH` merges `vars` (`null` removes a key), bumps the environment generation, and terminates any running MicroVM. On every `RunMicrovm` call, `hatch` sends `runHookPayload` containing `{"env":{"HATCH_ENV_ID":"pr-123","HATCH_PREVIEW_URL":"https://pr-123.preview.example.com/",...}}` (max 50 keys, 4,096 bytes serialized), so Config Vars act as the single source of truth for runtime configuration without rebuilding the MicroVM image. (For backward compatibility with images built without a `/run` hook, `hatch` falls back to booting without `runHookPayload` only when no user Config Vars are set.)
 
 By default, [`build-microvm-image.sh`](examples/github-actions/scripts/build-microvm-image.sh) automatically wraps your container image—without modifying your `Dockerfile`—with [`hatch-run-hook.mjs`](examples/github-actions/scripts/hatch-run-hook.mjs) (Node.js) and [`hatch-run-hook.rb`](examples/github-actions/scripts/hatch-run-hook.rb) (Ruby stdlib, so Node-less Rails images work out of the box), and enables the `/ready` + `/run` hooks on port `9000`. On every `/run`, the wrapper:
 
-1. Merges `runHookPayload` `env` overrides into the environment (ignoring reserved wrapper control keys such as `HATCH_RELEASE_COMMAND` and `HATCH_ENV_FILE`, which are only honored from the image environment)
+1. Merges `runHookPayload` `env` overrides into the environment (ignoring reserved wrapper control keys such as `HATCH_ENV_FILE`, which are only honored from the image environment)
 2. Writes `/tmp/hatch-runtime-env.sh` (`0600`) so interactive shells (`AWS_SHELL_INGRESS`) and `hatch-exec` see the exact same Config Vars (e.g. `bin/rails console`)
-3. Optionally runs `HATCH_RELEASE_COMMAND` (disabled by default; opt in via `PREVIEW_BOOT_RELEASE_COMMAND`) with those Config Vars before starting the server
-4. Exits the wrapper if the running app crashes unexpectedly so the MicroVM terminates and `hatch` can recover it on the next request
+3. Starts the application with the merged environment, waits for its TCP port to accept connections, and exits the wrapper if the running app crashes unexpectedly so the MicroVM terminates and `hatch` can recover it on the next request
 
 ### Destroy an Environment
 
@@ -346,7 +345,7 @@ Example workflows for your application repository are provided in [`examples/git
 
 ### Database Setup & Cleanup
 
-- By default, `PREVIEW_DB_SETUP_COMMAND` (default: `bin/rails db:prepare`) runs against the built container image in CI (pulling any existing runtime Config Vars from `GET /api/envs/:envId/config` first) and must be idempotent. If you want separate first-boot creation/seeding vs. subsequent migration commands in CI, set `PREVIEW_DB_POSTDEPLOY_COMMAND` (runs when the PR database does not exist yet) and/or `PREVIEW_DB_RELEASE_COMMAND` (runs when it already exists; default `bin/rails db:migrate`). If you also want a release command to run on every MicroVM `/run` boot (opt-in, disabled by default), set `PREVIEW_BOOT_RELEASE_COMMAND`. The GitHub runner must be able to reach the database (use a self-hosted runner or an ECS one-off task if the DB is in a private VPC).
+- By default, `PREVIEW_DB_SETUP_COMMAND` (default: `bin/rails db:prepare`) runs against the built container image in CI (pulling any existing runtime Config Vars from `GET /api/envs/:envId/config` first) and must be idempotent. If you want separate first-boot creation/seeding vs. subsequent migration commands in CI, set `PREVIEW_DB_POSTDEPLOY_COMMAND` (runs when the PR database does not exist yet) and/or `PREVIEW_DB_RELEASE_COMMAND` (runs when it already exists; default `bin/rails db:migrate`). The GitHub runner must be able to reach the database (use a self-hosted runner or an ECS one-off task if the DB is in a private VPC).
 - To let MicroVMs reach a VPC database, create an egress Network Connector and set `PREVIEW_EGRESS_CONNECTOR` (at image build time) and `AWS_EGRESS_NETWORK_CONNECTORS` in `hatch` (at runtime).
 - `preview-sweep.yml` runs daily to clean up databases and MicroVM images that remain if `preview-cleanup.yml` fails or an environment is destroyed via `ZOMBIE_TTL_DAYS` / the Admin UI.
 
@@ -373,7 +372,6 @@ Example workflows for your application repository are provided in [`examples/git
 | `PREVIEW_DB_SETUP_COMMAND` | vars (optional) | `bin/rails db:prepare` |
 | `PREVIEW_DB_POSTDEPLOY_COMMAND` | vars (optional) | `bin/rails db:prepare db:seed` |
 | `PREVIEW_DB_RELEASE_COMMAND` | vars (optional) | `bin/rails db:migrate` |
-| `PREVIEW_BOOT_RELEASE_COMMAND` | vars (optional) | `bin/rails db:migrate` (opt-in command run on MicroVM `/run` boot) |
 | `PREVIEW_EGRESS_CONNECTOR` | vars (optional) | ARN of your egress Network Connector |
 | `CI_WEBHOOK_SECRET` | secrets | Same value as `CI_WEBHOOK_SECRET` in `hatch` |
 | `PREVIEW_DATABASE_URL_BASE` | secrets | `postgres://user:pass@db.example.internal:5432` (without DB name) |

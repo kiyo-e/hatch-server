@@ -8,11 +8,9 @@
  *   1. Merges `payload.env` onto the container's initial environment (ignoring reserved wrapper keys)
  *   2. Atomically writes a mode-0600 POSIX shell env file (`HATCH_ENV_FILE`, read only from image env)
  *      so interactive shells (`AWS_SHELL_INGRESS`) and `hatch-exec` inherit the exact runtime Config Vars
- *   3. Runs an optional release/migration command (`HATCH_RELEASE_COMMAND`, read only from image env)
- *      with the merged environment before starting the server
- *   4. Starts (or restarts) the target command, waits until its TCP port accepts connections,
+ *   3. Starts (or restarts) the target command, waits until its TCP port accepts connections,
  *      and replies `200 OK`
- *   5. Exits the wrapper if the running application crashes unexpectedly, so the MicroVM terminates
+ *   4. Exits the wrapper if the running application crashes unexpectedly, so the MicroVM terminates
  *      and hatch can recover it on the next request
  *
  * Usage:
@@ -24,10 +22,7 @@
  *   HATCH_APP_HOST           Application host to poll for readiness (default: 127.0.0.1)
  *   HATCH_APP_PORT           Application port to poll (default: APP_TARGET_PORT || PORT || 8080)
  *   HATCH_ENV_FILE           POSIX shell file for shell/console sessions (default: /tmp/hatch-runtime-env.sh, "none" to disable)
- *   HATCH_RELEASE_COMMAND    Optional release command run before starting the app (default: unset / disabled)
- *   HATCH_RELEASE_TIMEOUT_MS Release command timeout in milliseconds (default: 45000)
- *   HATCH_READY_TIMEOUT_MS   Readiness timeout in milliseconds (default: 30000)
- *   HATCH_RUN_TIMEOUT_MS     Overall /run budget in milliseconds (default: 55000)
+ *   HATCH_READY_TIMEOUT_MS   Readiness timeout in milliseconds (default: 55000)
  */
 import { spawn } from "node:child_process";
 import { chmodSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
@@ -47,10 +42,7 @@ const baseEnv = { ...process.env };
 const hookHost = baseEnv.HATCH_HOOK_HOST || "0.0.0.0";
 const hookPort = Number.parseInt(baseEnv.HATCH_HOOK_PORT ?? "9000", 10);
 const envFile = (baseEnv.HATCH_ENV_FILE ?? "/tmp/hatch-runtime-env.sh").trim();
-const releaseCmd = (baseEnv.HATCH_RELEASE_COMMAND ?? "").trim();
-const runBudgetMs = Number.parseInt(baseEnv.HATCH_RUN_TIMEOUT_MS ?? "55000", 10);
-const releaseTimeoutConfigMs = Number.parseInt(baseEnv.HATCH_RELEASE_TIMEOUT_MS ?? "45000", 10);
-const readyTimeoutConfigMs = Number.parseInt(baseEnv.HATCH_READY_TIMEOUT_MS ?? "30000", 10);
+const readyTimeoutMs = Number.parseInt(baseEnv.HATCH_READY_TIMEOUT_MS ?? "55000", 10);
 const appHost = baseEnv.HATCH_APP_HOST || "127.0.0.1";
 const appPort = Number.parseInt(baseEnv.HATCH_APP_PORT || baseEnv.APP_TARGET_PORT || baseEnv.PORT || "8080", 10);
 
@@ -62,17 +54,13 @@ const RESERVED_ENV_KEYS = new Set([
   "HATCH_APP_HOST",
   "HATCH_APP_PORT",
   "HATCH_ENV_FILE",
-  "HATCH_RELEASE_COMMAND",
-  "HATCH_RELEASE_TIMEOUT_MS",
   "HATCH_READY_TIMEOUT_MS",
-  "HATCH_RUN_TIMEOUT_MS",
   "HATCH_WORKDIR",
   "HATCH_ORIG_RUBYOPT",
 ]);
 const MAX_BODY_BYTES = 65536;
 
 let child = null;
-let activeRelease = null;
 let starting = Promise.resolve();
 let writtenOverrideKeys = new Set();
 let shuttingDown = false;
@@ -144,39 +132,6 @@ function writeRuntimeEnvFile(targetFile, overrides) {
   }
 }
 
-function runReleaseCommand(cmd, env, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    const proc = spawn("/bin/sh", ["-c", cmd], {
-      env,
-      stdio: "inherit",
-      detached: process.platform !== "win32",
-    });
-    activeRelease = proc;
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      stopProcess(proc).catch(() => {});
-    }, timeoutMs);
-
-    proc.once("error", (err) => {
-      clearTimeout(timer);
-      if (activeRelease === proc) activeRelease = null;
-      reject(err);
-    });
-    proc.once("exit", (code, signal) => {
-      clearTimeout(timer);
-      if (activeRelease === proc) activeRelease = null;
-      if (timedOut) {
-        reject(new Error(`Release command timed out after ${timeoutMs}ms`));
-      } else if (code === 0) {
-        resolve();
-      } else {
-        reject(new Error(`Release command failed (code=${code}, signal=${signal})`));
-      }
-    });
-  });
-}
-
 function canConnect(host, port) {
   return new Promise((resolve) => {
     const socket = net.connect({ host, port });
@@ -239,15 +194,6 @@ async function startWithEnv(overrides) {
   const env = { ...baseEnv, ...overrides };
 
   writeRuntimeEnvFile(envFile, overrides);
-
-  const runDeadline = Date.now() + runBudgetMs;
-
-  if (releaseCmd && releaseCmd !== "none") {
-    const releaseTimeoutMs = Math.min(releaseTimeoutConfigMs, Math.max(1000, runDeadline - Date.now()));
-    await runReleaseCommand(releaseCmd, env, releaseTimeoutMs);
-  }
-
-  const readyTimeoutMs = Math.min(readyTimeoutConfigMs, Math.max(1000, runDeadline - Date.now()));
 
   const proc = spawn(command, args, {
     env,
@@ -370,7 +316,6 @@ async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   await new Promise((resolve) => server.close(() => resolve()));
-  await stopProcess(activeRelease);
   await stopProcess(child);
   process.exit(0);
 }

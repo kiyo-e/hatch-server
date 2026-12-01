@@ -2,7 +2,7 @@
 #
 #   1. Build the arm64 container image and push to ECR with a branch-based tag
 #   2. Create and seed/migrate the PR database using that image (with any runtime Config Vars already set on hatch)
-#   3. Create or update the per-PR MicroVM image (auto-wrapped with /run hook for runtime Config Vars, release command, and shell access)
+#   3. Create or update the per-PR MicroVM image (auto-wrapped with /run hook for runtime Config Vars and shell access)
 #   4. Register the ARN with hatch (terminates old MicroVMs and boots the latest version on next request)
 #   5. Prune old MicroVM image versions
 #
@@ -11,7 +11,6 @@
 #            PREVIEW_BUILD_ROLE_ARN, HATCH_API_BASE_URL, PREVIEW_BASE_DOMAIN,
 #            PREVIEW_DB_SETUP_COMMAND (optional, default: bin/rails db:prepare),
 #            PREVIEW_DB_POSTDEPLOY_COMMAND (optional), PREVIEW_DB_RELEASE_COMMAND (optional),
-#            PREVIEW_BOOT_RELEASE_COMMAND (optional, opt-in release command run on MicroVM /run boot),
 #            PREVIEW_EGRESS_CONNECTOR (optional), PREVIEW_REQUIRED_LABEL (optional)
 #   secrets: CI_WEBHOOK_SECRET, PREVIEW_DATABASE_URL_BASE (e.g. postgres://user:pass@db.example.internal:5432)
 #   files:   Copy examples/github-actions/scripts/* to .github/hatch/
@@ -204,20 +203,9 @@ jobs:
           ARTIFACT_BUCKET: ${{ vars.PREVIEW_ARTIFACT_BUCKET }}
           BUILD_ROLE_ARN: ${{ vars.PREVIEW_BUILD_ROLE_ARN }}
           EGRESS_CONNECTOR: ${{ vars.PREVIEW_EGRESS_CONNECTOR }}
-          PREVIEW_URL: https://${{ env.ENV_ID }}.${{ vars.PREVIEW_BASE_DOMAIN }}/
-          BOOT_RELEASE_COMMAND: ${{ vars.PREVIEW_BOOT_RELEASE_COMMAND }}
         run: |
-          # Keep secrets (such as DATABASE_URL) out of MicroVM image env vars; they are seeded
-          # as runtime Config Vars on initial registration and injected via /run without rebuilding.
-          ENVIRONMENT_JSON="$(jq -cn \
-            --arg env_id "$ENV_ID" \
-            --arg preview_url "$PREVIEW_URL" \
-            --arg release_cmd "$BOOT_RELEASE_COMMAND" \
-            '{
-              HATCH_ENV_ID: $env_id,
-              HATCH_PREVIEW_URL: $preview_url
-            } + (if $release_cmd != "" and $release_cmd != "none" then {HATCH_RELEASE_COMMAND: $release_cmd} else {} end)')"
-          export ENVIRONMENT_JSON
+          # Keep per-environment config and secrets (such as DATABASE_URL) out of the MicroVM image;
+          # hatch injects HATCH_ENV_ID, HATCH_PREVIEW_URL, and Config Vars on every boot via /run.
           .github/hatch/build-microvm-image.sh
 
       - name: Register to hatch

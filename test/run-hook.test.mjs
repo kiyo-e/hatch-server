@@ -68,7 +68,7 @@ const RUNTIMES = [
 
 for (const rt of RUNTIMES) {
   test(
-    `${rt.name}: injects runHookPayload env vars, writes shell env file, runs release command, ignores reserved keys, and restarts cleanly`,
+    `${rt.name}: injects runHookPayload env vars, writes shell env file, ignores reserved keys, and restarts cleanly`,
     { skip: rt.skip },
     async (t) => {
       const dir = await mkdtemp(join(tmpdir(), "hatch-run-hook-"));
@@ -76,23 +76,13 @@ for (const rt of RUNTIMES) {
 
       const envFile = join(dir, "hatch-runtime-env.sh");
       const forbiddenEnvFile = join(dir, "evil-env.sh");
-      const forbiddenMarker = join(dir, "pwned.txt");
-      const releaseLog = join(dir, "release.json");
       const childScript = join(dir, "child.mjs");
       await writeFile(
         childScript,
         `
 import http from "node:http";
-import { readFileSync } from "node:fs";
 const port = Number(process.env.HATCH_APP_PORT);
-const srv = http.createServer((req, res) => {
-  if (req.url === "/crash") {
-    res.writeHead(200);
-    res.end("bye", () => process.exit(42));
-    return;
-  }
-  let release = null;
-  try { release = JSON.parse(readFileSync(${JSON.stringify(releaseLog)}, "utf8")); } catch {}
+const srv = http.createServer((_req, res) => {
   res.writeHead(200, { "Content-Type": "application/json" });
   res.end(JSON.stringify({
     FEATURE_X: process.env.FEATURE_X ?? null,
@@ -100,10 +90,8 @@ const srv = http.createServer((req, res) => {
     TRICKY: process.env.TRICKY ?? null,
     HATCH_ENV_ID: process.env.HATCH_ENV_ID ?? null,
     HATCH_ENV_FILE: process.env.HATCH_ENV_FILE ?? null,
-    HATCH_RELEASE_COMMAND: process.env.HATCH_RELEASE_COMMAND ?? null,
     RUBYOPT: process.env.RUBYOPT ?? null,
     PID: process.pid,
-    release,
   }));
 });
 srv.listen(port, "127.0.0.1");
@@ -111,26 +99,8 @@ process.on("SIGTERM", () => srv.close(() => process.exit(0)));
 `
       );
 
-      const releaseScript = join(dir, "migrate.mjs");
-      await writeFile(
-        releaseScript,
-        `
-import { writeFileSync } from "node:fs";
-if (process.env.FAIL_MIGRATION === "1") {
-  console.error("simulated migration failure");
-  process.exit(1);
-}
-writeFileSync(${JSON.stringify(releaseLog)}, JSON.stringify({
-  FEATURE_X: process.env.FEATURE_X ?? null,
-  HATCH_ENV_ID: process.env.HATCH_ENV_ID ?? null,
-  ranAt: Date.now(),
-}));
-`
-      );
-
       const hookPort = await freePort();
       const appPort = await freePort();
-      const imageReleaseCmd = `${JSON.stringify(process.execPath)} ${JSON.stringify(releaseScript)}`;
 
       const proc = spawn(rt.cmd, [...rt.baseArgs, "--", process.execPath, childScript], {
         env: {
@@ -142,9 +112,7 @@ writeFileSync(${JSON.stringify(releaseLog)}, JSON.stringify({
           HATCH_APP_HOST: "127.0.0.1",
           HATCH_APP_PORT: String(appPort),
           HATCH_ENV_FILE: envFile,
-          HATCH_RELEASE_COMMAND: imageReleaseCmd,
           HATCH_READY_TIMEOUT_MS: "5000",
-          HATCH_RELEASE_TIMEOUT_MS: "5000",
         },
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -177,7 +145,6 @@ writeFileSync(${JSON.stringify(releaseLog)}, JSON.stringify({
               BAKED_VAR: "overridden",
               TRICKY: trickyVal,
               HATCH_ENV_ID: "pr-1",
-              HATCH_RELEASE_COMMAND: `touch ${forbiddenMarker}`,
               HATCH_ENV_FILE: forbiddenEnvFile,
               HATCH_APP_PORT: "1",
             },
@@ -191,19 +158,10 @@ writeFileSync(${JSON.stringify(releaseLog)}, JSON.stringify({
       assert.equal(body1.TRICKY, trickyVal);
       assert.equal(body1.HATCH_ENV_ID, "pr-1");
       assert.equal(body1.HATCH_ENV_FILE, envFile);
-      assert.equal(body1.HATCH_RELEASE_COMMAND, imageReleaseCmd);
       if (rt.extraEnv.HATCH_ORIG_RUBYOPT) {
         assert.equal(body1.RUBYOPT, "-W0");
       }
-      // Reserved payload keys did not execute arbitrary commands or write to arbitrary paths
-      await assert.rejects(access(forbiddenMarker));
       await assert.rejects(access(forbiddenEnvFile));
-
-      // Image-level release command ran BEFORE server ready and saw the runtime Config Vars
-      assert.deepEqual(
-        body1.release && { FEATURE_X: body1.release.FEATURE_X, HATCH_ENV_ID: body1.release.HATCH_ENV_ID },
-        { FEATURE_X: "on", HATCH_ENV_ID: "pr-1" }
-      );
 
       // Shell env file has 0600 permissions and safely exports tricky chars without shell evaluation
       const fileStat = await stat(envFile);
@@ -264,22 +222,11 @@ writeFileSync(${JSON.stringify(releaseLog)}, JSON.stringify({
         HATCH_ENV_ID: "pr-2",
       });
 
-      // 3. Failing release command returns 500 and does not start the app
-      const resFail = await fetch(`http://127.0.0.1:${hookPort}/run`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ env: { FAIL_MIGRATION: "1" } }),
-      });
-      assert.equal(resFail.status, 500);
-      const failJson = await resFail.json();
-      assert.equal(failJson.ok, false);
-      assert.match(failJson.error, /Release command failed/);
-
       // Clean shutdown via SIGTERM
       const exited = new Promise((resolveExit) => proc.once("exit", (code) => resolveExit(code)));
       proc.kill("SIGTERM");
       assert.equal(await exited, 0);
-      assert.match(await readFile(envFile, "utf8"), /export FAIL_MIGRATION='1'/);
+      assert.match(await readFile(envFile, "utf8"), /export HATCH_ENV_ID='pr-2'/);
     }
   );
 
