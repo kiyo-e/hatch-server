@@ -202,11 +202,13 @@ A debugging aid for running commands inside a running preview (`bin/rails consol
 1. Set `AWS_SHELL_INGRESS=true` for `hatch` and restart it.
 2. Restart the MicroVM (`POST /api/envs/<envId>/restart` or the Admin UI **Restart MicroVM** button). Shell access can only be attached when a MicroVM starts, so MicroVMs that were already running stay closed.
 3. Look up `microvmId` in `GET /api/envs/<envId>/status`, select that MicroVM in the Lambda console and choose **Connect**. From the CLI, issue a token with `aws lambda-microvms create-microvm-shell-auth-token --microvm-identifier <microvmId> --expiration-in-minutes 30`.
-4. Inside the shell, enter the application container:
+4. Inside the shell, enter the application container (images built with [`build-microvm-image.sh`](examples/github-actions/scripts/build-microvm-image.sh) automatically load runtime Config Vars into interactive shells and provide `hatch-exec`):
 
    ```bash
    ctr task ls
    ctr task exec -t --exec-id shell <task id> /bin/sh
+   # Or run a command directly with runtime Config Vars and WORKDIR applied:
+   ctr task exec -t --exec-id console <task id> hatch-exec bin/rails console
    ```
 
 Things to know:
@@ -305,7 +307,13 @@ curl -X PATCH "https://api.preview.example.com/api/envs/pr-123/config" \
   -d '{"vars":{"FEATURE_FLAG":"true","OLD_VAR":null}}'
 ```
 
-`PATCH` merges `vars` (`null` removes a key), bumps the environment generation, and terminates any running MicroVM. When non-empty, the next `RunMicrovm` call receives `runHookPayload` containing `{"env":{"HATCH_ENV_ID":"pr-123","HATCH_PREVIEW_URL":"https://pr-123.preview.example.com/",...}}` (max 50 keys, 4,096 bytes serialized), so Config Vars apply without rebuilding the MicroVM image. See [`examples/github-actions/scripts/hatch-run-hook.mjs`](examples/github-actions/scripts/hatch-run-hook.mjs) for a zero-dependency `/run` hook wrapper that consumes `runHookPayload` before starting your app.
+`PATCH` merges `vars` (`null` removes a key), bumps the environment generation, and terminates any running MicroVM. On every `RunMicrovm` call, `hatch` sends `runHookPayload` containing `{"env":{"HATCH_ENV_ID":"pr-123","HATCH_PREVIEW_URL":"https://pr-123.preview.example.com/",...}}` (max 50 keys, 4,096 bytes serialized), so Config Vars act as the single source of truth for runtime configuration without rebuilding the MicroVM image. (For backward compatibility with images built without a `/run` hook, `hatch` falls back to booting without `runHookPayload` only when no user Config Vars are set.)
+
+By default, [`build-microvm-image.sh`](examples/github-actions/scripts/build-microvm-image.sh) automatically wraps your container image—without modifying your `Dockerfile`—with the single statically linked Go binary built from [`examples/github-actions/scripts/hatch-run-hook/`](examples/github-actions/scripts/hatch-run-hook/) (no Node.js, Ruby, or libc required in the base image), and enables the `/ready` + `/run` hooks on port `9000`. On every `/run`, the wrapper:
+
+1. Merges `runHookPayload` `env` overrides into the environment (ignoring reserved wrapper control keys such as `HATCH_ENV_FILE`, which are only honored from the image environment)
+2. Writes `/tmp/hatch-runtime-env.sh` (`0600`) so interactive shells (`AWS_SHELL_INGRESS`) and `hatch-exec` see the exact same Config Vars (e.g. `bin/rails console`)
+3. Starts the application with the merged environment, waits for its TCP port to accept connections, and exits the wrapper if the running app crashes unexpectedly so the MicroVM terminates and `hatch` can recover it on the next request
 
 ### Destroy an Environment
 
@@ -324,7 +332,7 @@ Example workflows for your application repository are provided in [`examples/git
 
 | Workflow | Trigger | Purpose |
 | :--- | :--- | :--- |
-| [`preview-deploy.yml`](examples/github-actions/preview-deploy.yml) | PR open / update / label | Create GitHub Deployment → push app image to ECR → set up/migrate PR DB → build/update MicroVM image → register image + PR metadata with `hatch` → prune old versions → comment preview URL & update Deployment status |
+| [`preview-deploy.yml`](examples/github-actions/preview-deploy.yml) | PR open / update / label | Create GitHub Deployment → push app image to ECR → set up/migrate PR DB → build/update MicroVM image → register image + PR metadata (and initial `DATABASE_URL` Config Var) with `hatch` → prune old versions → comment preview URL & update Deployment status |
 | [`preview-cleanup.yml`](examples/github-actions/preview-cleanup.yml) | PR close / unlabel / manual | Destroy environment via `hatch` → drop PR DB → delete ECR tag & S3 build artifacts → mark GitHub Deployments `inactive` |
 | [`preview-sweep.yml`](examples/github-actions/preview-sweep.yml) | Daily / manual | Clean up leftover DBs and MicroVM images for closed PRs |
 
@@ -333,17 +341,17 @@ Example workflows for your application repository are provided in [`examples/git
 - **Container images (ECR)**: Pushed with tag `pr-<number>-<branch>` (invalid characters replaced with `-`), overwriting the same tag on subsequent pushes. Untagged images are expired by the ECR lifecycle policy ([`examples/aws/ecr-lifecycle-policy.json`](examples/aws/ecr-lifecycle-policy.json)). Use a dedicated ECR repository for previews.
 - **MicroVM images**: One image per PR (`preview-pr-<number>`), adding a new version via `update-microvm-image` on each push. This keeps image count proportional to open PRs (limit: 100/region) while keeping only the latest 2 versions (limit: 50/image; the previous version is retained briefly in case a terminating MicroVM still references it). Set `PREVIEW_REQUIRED_LABEL` (e.g. `preview`) to build previews opt-in by PR label and stay well below the 100-image regional quota; removing that label triggers `preview-cleanup.yml` automatically, and `preview-cleanup.yml` also supports `workflow_dispatch` with a `pr_number` input.
 - Re-registering the same ARN in `hatch` terminates the old MicroVM so the next request boots the newest version.
-- MicroVMs run on `arm64`, so container images are built for `arm64`. The MicroVM Dockerfile pins the app image by digest (`FROM`) and adds a small metadata file via `COPY` (adding a layer avoids `An unknown error occurred.` on OCI-format images pushed by `docker buildx`).
+- MicroVMs run on `arm64`, so container images are built for `arm64`. [`build-microvm-image.sh`](examples/github-actions/scripts/build-microvm-image.sh) pins the app image by digest (`FROM`), adds metadata and the `/run` hook wrapper (`WRAP_RUN_HOOK=true` by default, preserving the base image's `ENTRYPOINT`, `CMD`, `WORKDIR`, and `USER`), and enables the `/ready` + `/run` hooks.
 
 ### Database Setup & Cleanup
 
-- By default, `PREVIEW_DB_SETUP_COMMAND` (default: `bin/rails db:prepare`) runs against the built container image and must be idempotent. If you want separate first-boot creation/seeding vs. subsequent migration commands, set `PREVIEW_DB_POSTDEPLOY_COMMAND` (runs when the PR database does not exist yet) and/or `PREVIEW_DB_RELEASE_COMMAND` (runs when it already exists; default `bin/rails db:migrate`). The GitHub runner must be able to reach the database (use a self-hosted runner or an ECS one-off task if the DB is in a private VPC).
+- By default, `PREVIEW_DB_SETUP_COMMAND` (default: `bin/rails db:prepare`) runs against the built container image in CI (pulling any existing runtime Config Vars from `GET /api/envs/:envId/config` first) and must be idempotent. If you want separate first-boot creation/seeding vs. subsequent migration commands in CI, set `PREVIEW_DB_POSTDEPLOY_COMMAND` (runs when the PR database does not exist yet) and/or `PREVIEW_DB_RELEASE_COMMAND` (runs when it already exists; default `bin/rails db:migrate`). The GitHub runner must be able to reach the database (use a self-hosted runner or an ECS one-off task if the DB is in a private VPC).
 - To let MicroVMs reach a VPC database, create an egress Network Connector and set `PREVIEW_EGRESS_CONNECTOR` (at image build time) and `AWS_EGRESS_NETWORK_CONNECTORS` in `hatch` (at runtime).
 - `preview-sweep.yml` runs daily to clean up databases and MicroVM images that remain if `preview-cleanup.yml` fails or an environment is destroyed via `ZOMBIE_TTL_DAYS` / the Admin UI.
 
 ### Setup
 
-1. Copy the 3 workflows into `.github/workflows/` and `examples/github-actions/scripts/*.sh` (plus `hatch-run-hook.mjs` if using runtime Config Vars) into `.github/hatch/` in your application repository.
+1. Copy the 3 workflows into `.github/workflows/` and `examples/github-actions/scripts/*` into `.github/hatch/` in your application repository.
 2. Provision the required AWS resources using the example policies in [`examples/aws/`](examples/aws/):
    - Dedicated ECR repository (`ecr-lifecycle-policy.json`)
    - S3 bucket for build artifacts (`s3-lifecycle-configuration.json`, expires artifacts after 7 days)
@@ -369,7 +377,7 @@ Example workflows for your application repository are provided in [`examples/git
 | `PREVIEW_DATABASE_URL_BASE` | secrets | `postgres://user:pass@db.example.internal:5432` (without DB name) |
 
 > [!NOTE]
-> `DATABASE_URL` is passed as a MicroVM image environment variable and is visible to IAM principals with permission to describe the image. Use a dedicated DB user scoped strictly to preview databases.
+> `DATABASE_URL` is seeded as a runtime Config Var on the initial `register` call (not baked into the MicroVM image), so subsequent deploys keep any overrides edited in `hatch`. Use a dedicated DB user scoped strictly to preview databases.
 
 ## Reverse Proxy & Framework Notes
 

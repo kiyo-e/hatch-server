@@ -25,8 +25,8 @@ export const CLEANUP_RETRY_DELAY_MS = 10 * 60 * 1000;
 // Wait up to 30s for TerminateMicrovm before deleting the image (AWS rejects deletion while VMs are running).
 export const TERMINATION_WAIT_TIMEOUT_MS = 30 * 1000;
 export const TERMINATION_POLL_INTERVAL_MS = 2 * 1000;
-// RunMicrovm returns while the MicroVM is still PENDING; its endpoint only answers once it is RUNNING.
-export const BOOT_WAIT_TIMEOUT_MS = 60 * 1000;
+// RunMicrovm returns while the MicroVM is still PENDING; allow up to 75s (60s max /run hook + restore margin).
+export const BOOT_WAIT_TIMEOUT_MS = 75 * 1000;
 export const BOOT_POLL_INTERVAL_MS = 500;
 export const MAX_RUN_HOOK_PAYLOAD_BYTES = 4096;
 export const ENV_VAR_KEY_REGEX = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
@@ -709,12 +709,9 @@ export class PreviewEnvironment {
     }
     this.cachedToken = null;
 
-    const runHookPayload =
-      env.configVars && Object.keys(env.configVars).length > 0
-        ? buildRunHookPayload(this.envId, env.configVars, this.options.previewBaseDomain)
-        : undefined;
-
-    const started = await this.aws.runMicroVm({
+    const hasConfigVars = Boolean(env.configVars && Object.keys(env.configVars).length > 0);
+    const runHookPayload = buildRunHookPayload(this.envId, env.configVars ?? {}, this.options.previewBaseDomain);
+    const baseRunParams = {
       imageIdentifier: env.imageIdentifier,
       imageVersion: env.imageVersion,
       maxIdleDurationSeconds: MAX_IDLE_DURATION_SECONDS,
@@ -724,10 +721,33 @@ export class PreviewEnvironment {
       executionRoleArn: this.options.executionRoleArn,
       egressNetworkConnectors: this.options.egressNetworkConnectors,
       shellIngress: this.options.shellIngress,
-      // Idempotency token prevents duplicate MicroVMs when the HTTP client retries 5xx/429.
-      clientToken: randomUUID(),
-      ...(runHookPayload !== undefined ? { runHookPayload } : {}),
-    });
+    };
+
+    let started;
+    try {
+      started = await this.aws.runMicroVm({
+        ...baseRunParams,
+        // Idempotency token prevents duplicate MicroVMs when the HTTP client retries 5xx/429.
+        clientToken: randomUUID(),
+        runHookPayload,
+      });
+    } catch (err) {
+      // AWS rejects runHookPayload with HTTP 400 when the image was built without a /run hook.
+      // Only fall back when no user Config Vars were configured so explicit overrides never silently drop.
+      if (
+        !hasConfigVars &&
+        err instanceof Error &&
+        /RunMicrovm failed \(400\)/i.test(err.message) &&
+        /run hook/i.test(err.message)
+      ) {
+        started = await this.aws.runMicroVm({
+          ...baseRunParams,
+          clientToken: randomUUID(),
+        });
+      } else {
+        throw err;
+      }
+    }
 
     const vm: ActiveVm = {
       microvmId: started.microvmId,

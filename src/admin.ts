@@ -268,7 +268,7 @@ function detailPage(
     ${status.registered
       ? html`<h2>Config Vars</h2>
         <div class="panel">
-          <div class="muted">Setting overrides automatically injects <code>HATCH_ENV_ID</code> and <code>HATCH_PREVIEW_URL</code> into <code>runHookPayload</code> and restarts the running MicroVM.</div>
+          <div class="muted">Config Vars (along with <code>HATCH_ENV_ID</code> and <code>HATCH_PREVIEW_URL</code>) are injected via <code>runHookPayload</code> on every boot—applying to the app and shell sessions without rebuilding the image—and changing them restarts any running MicroVM.</div>
           ${configEntries.length > 0
             ? html`<details>
                 <summary>Reveal ${configEntries.length} ${configEntries.length === 1 ? "variable" : "variables"}</summary>

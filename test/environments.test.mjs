@@ -1083,11 +1083,45 @@ test("patchConfig and register inject runHookPayload with HATCH_ENV_ID and HATCH
     },
   });
 
-  // Clearing all config vars omits runHookPayload on subsequent boot.
+  // Clearing all config vars still sends runHookPayload with HATCH_ENV_ID and HATCH_PREVIEW_URL.
   await w.env.patchConfig({ API_URL: null, DEBUG: null });
   assert.equal((await w.env.status()).configKeys, undefined);
   assert.equal(await w.request("/"), 200);
-  assert.equal(w.aws.runParams[2].runHookPayload, undefined);
+  assert.deepEqual(JSON.parse(w.aws.runParams[2].runHookPayload), {
+    env: {
+      HATCH_ENV_ID: ENV_ID,
+      HATCH_PREVIEW_URL: "https://pr-1.preview.example.com/",
+    },
+  });
+});
+
+test("provisionNewMicroVm: falls back without runHookPayload for hook-less images only when configVars is empty", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const w = setup({ previewBaseDomain: "preview.example.com" });
+  const origRun = w.aws.runMicroVm.bind(w.aws);
+  w.aws.runMicroVm = async (params) => {
+    if (params.runHookPayload !== undefined) {
+      w.aws.runParams.push(params);
+      throw new Error(
+        'RunMicrovm failed (400): {"message":"The run hook must be enabled in the MicroVM image to pass the run hook payload."}'
+      );
+    }
+    return origRun(params);
+  };
+
+  // Empty configVars: retries without runHookPayload and succeeds.
+  await w.env.register("img-no-hook");
+  assert.equal(await w.request("/"), 200);
+  assert.equal(w.aws.runParams.length, 2);
+  assert.notEqual(w.aws.runParams[0].runHookPayload, undefined);
+  assert.equal(w.aws.runParams[1].runHookPayload, undefined);
+  assert.notEqual(w.aws.runParams[0].clientToken, w.aws.runParams[1].clientToken);
+
+  // Non-empty configVars: does NOT silently drop overrides; boot fails (502).
+  await w.env.patchConfig({ FEATURE: "on" });
+  assert.equal(await w.request("/"), 502);
+  assert.equal(w.aws.runParams.length, 3);
+  assert.notEqual(w.aws.runParams[2].runHookPayload, undefined);
 });
 
 test("register and patchConfig reject config payloads exceeding 4096 bytes", async () => {
