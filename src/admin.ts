@@ -6,7 +6,9 @@ import type { AccessVerifier } from "./access.ts";
 import { publicScheme, type Config } from "./config.ts";
 import {
   CleanupIncompleteError,
+  type ConfigPatch,
   ConfigPayloadTooLargeError,
+  type ConfigView,
   ConfigValidationError,
   ENV_VAR_KEY_REGEX,
   envState,
@@ -211,7 +213,7 @@ function detailPage(
   status: EnvStatus,
   requestUrl: string,
   config: Config,
-  options: { configVars: Record<string, string>; logsEnabled: boolean; notice?: string }
+  options: { config: ConfigView; logsEnabled: boolean; notice?: string }
 ): Markup {
   const { envId } = status;
   const pending = status.cleanupPending;
@@ -221,7 +223,11 @@ function detailPage(
   const safeSourceUrl = safeHttpUrl(meta?.sourceUrl);
   const logGroup = image ? logGroupForImage(image, config.aws.logGroupPrefix) : undefined;
   const cwUrl = logGroup ? cloudWatchConsoleUrl(config.aws.region, logGroup, status.microvmId) : undefined;
-  const configEntries = Object.entries(options.configVars).sort(([a], [b]) => a.localeCompare(b));
+  // Readable vars carry their value; a secret has none to show.
+  const configRows: { key: string; value?: string }[] = [
+    ...Object.entries(options.config.vars).map(([key, value]) => ({ key, value })),
+    ...options.config.secrets.map((key) => ({ key })),
+  ].sort((a, b) => a.key.localeCompare(b.key));
 
   const body = html`<h1>${envId}</h1>
     <dl>
@@ -269,31 +275,38 @@ function detailPage(
       ? html`<h2>Config Vars</h2>
         <div class="panel">
           <div class="muted">Config Vars (along with <code>HATCH_ENV_ID</code> and <code>HATCH_PREVIEW_URL</code>) are injected via <code>runHookPayload</code> on every boot—applying to the app and shell sessions without rebuilding the image—and changing them restarts any running MicroVM.</div>
-          ${configEntries.length > 0
-            ? html`<details>
-                <summary>Reveal ${configEntries.length} ${configEntries.length === 1 ? "variable" : "variables"}</summary>
-                <div class="table-wrap" style="margin-top: 10px;">
-                  <table>
-                    <thead><tr><th>Key</th><th>Value</th><th></th></tr></thead>
-                    <tbody>
-                      ${configEntries.map(([k, v]) => html`<tr>
-                        <td><code>${k}</code></td>
-                        <td><code>${v}</code></td>
-                        <td>
-                          <form method="post" action="/admin/envs/${envId}/config">
-                            <input type="hidden" name="unset" value="${k}" />
-                            <button type="submit" class="secondary small">Remove</button>
-                          </form>
-                        </td>
-                      </tr>`)}
-                    </tbody>
-                  </table>
-                </div>
-              </details>`
+          <div class="muted" style="margin-top: 6px;">A sensitive value is write-only: it can be replaced or removed here, but not read back.</div>
+          ${configRows.length > 0
+            ? html`<div class="table-wrap" style="margin-top: 10px;">
+                <table>
+                  <thead><tr><th>Key</th><th>Value</th><th>Replace</th><th></th></tr></thead>
+                  <tbody>
+                    ${configRows.map(({ key, value }) => html`<tr>
+                      <td><code>${key}</code></td>
+                      <td>${value === undefined ? html`<span class="muted">sensitive (hidden)</span>` : html`<code>${value}</code>`}</td>
+                      <td>
+                        <form class="config-form" style="margin-top: 0;" method="post" action="/admin/envs/${envId}/config">
+                          <input type="hidden" name="key" value="${key}" />
+                          ${value === undefined ? html`<input type="hidden" name="sensitive" value="1" />` : ""}
+                          <input type="text" name="value" placeholder="new value" autocomplete="off" required />
+                          <button type="submit" class="secondary small">Replace</button>
+                        </form>
+                      </td>
+                      <td>
+                        <form method="post" action="/admin/envs/${envId}/config">
+                          <input type="hidden" name="unset" value="${key}" />
+                          <button type="submit" class="secondary small">Remove</button>
+                        </form>
+                      </td>
+                    </tr>`)}
+                  </tbody>
+                </table>
+              </div>`
             : html`<p class="muted" style="margin: 10px 0 0;">No runtime config overrides set.</p>`}
           <form class="config-form" method="post" action="/admin/envs/${envId}/config">
             <input type="text" name="key" placeholder="FEATURE_FLAG" required />
             <input type="text" name="value" placeholder="true" autocomplete="off" />
+            <label class="muted"><input type="checkbox" name="sensitive" value="1" checked /> Sensitive</label>
             <button type="submit" class="secondary">Set Variable</button>
           </form>
         </div>`
@@ -366,10 +379,10 @@ export function createAdminApp({ config, environments, access, logs }: AdminDeps
     if (!status.registered && !status.cleanupPending) {
       return c.redirect(`/admin?notice=${encodeURIComponent(`${envId} is not registered`)}`, 303);
     }
-    const configVars = status.registered ? ((await environments.getConfig(envId)) ?? {}) : {};
+    const view = (status.registered ? await environments.getConfig(envId) : undefined) ?? { vars: {}, secrets: [] };
     return c.html(
       detailPage(status, c.req.url, config, {
-        configVars,
+        config: view,
         logsEnabled,
         notice: c.req.query("notice"),
       })
@@ -432,7 +445,7 @@ export function createAdminApp({ config, environments, access, logs }: AdminDeps
       c.redirect(`/admin/envs/${envId}?notice=${encodeURIComponent(notice)}`, 303);
 
     const body = await c.req.parseBody();
-    let patch: Record<string, string | null>;
+    let patch: ConfigPatch;
     let notice: string;
 
     if (typeof body.unset === "string" && body.unset.trim()) {
@@ -440,7 +453,7 @@ export function createAdminApp({ config, environments, access, logs }: AdminDeps
       if (!ENV_VAR_KEY_REGEX.test(key)) {
         return backToDetail(`Invalid config variable key: ${key}`);
       }
-      patch = { [key]: null };
+      patch = { vars: { [key]: null } };
       notice = `Removed ${key}`;
     } else {
       const key = typeof body.key === "string" ? body.key.trim() : "";
@@ -451,7 +464,8 @@ export function createAdminApp({ config, environments, access, logs }: AdminDeps
       if (value.length > MAX_RUN_HOOK_PAYLOAD_BYTES) {
         return backToDetail(`Config variable ${key} exceeds ${MAX_RUN_HOOK_PAYLOAD_BYTES} characters`);
       }
-      patch = { [key]: value };
+      // The checkbox (or the hidden field of a sensitive row) decides the kind the value is stored as.
+      patch = body.sensitive === "1" ? { secrets: { [key]: value } } : { vars: { [key]: value } };
       notice = `Updated ${key}`;
     }
 

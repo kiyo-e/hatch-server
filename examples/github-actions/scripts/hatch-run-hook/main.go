@@ -6,8 +6,9 @@
 //  1. Merges `payload.env` onto the container's initial environment (ignoring reserved wrapper keys)
 //  2. Atomically writes a mode-0600 POSIX shell env file (`HATCH_ENV_FILE`, read only from image env)
 //     so interactive shells (`AWS_SHELL_INGRESS`) and `hatch-exec` inherit the exact runtime Config Vars
-//  3. Starts (or restarts) the target command, waits until its TCP port accepts connections,
-//     and replies `200 OK`
+//  3. Starts (or restarts) the target command and replies `200 OK` right away. The hook has a
+//     hard 60s limit and a restored MicroVM starts from a cold disk, so the wrapper does not wait
+//     for the application to listen; hatch holds the first requests until it answers
 //  4. Exits the wrapper if the running application crashes unexpectedly, so the MicroVM terminates
 //     and hatch can recover it on the next request
 //
@@ -19,10 +20,7 @@
 //
 //	HATCH_HOOK_HOST          Hook listener host (default: 0.0.0.0; AWS invokes hooks over guest netns)
 //	HATCH_HOOK_PORT          Hook listener port (default: 9000)
-//	HATCH_APP_HOST           Application host to poll for readiness (default: 127.0.0.1)
-//	HATCH_APP_PORT           Application port to poll (default: APP_TARGET_PORT || PORT || 8080)
 //	HATCH_ENV_FILE           POSIX shell file for shell/console sessions (default: /tmp/hatch-runtime-env.sh, "none" to disable)
-//	HATCH_READY_TIMEOUT_MS   Readiness timeout in milliseconds (default: 55000)
 package main
 
 import (
@@ -63,26 +61,20 @@ var (
 	}
 	// Wrapper control variables must only come from the image environment, never from runtime Config Vars.
 	reservedEnvKeys = map[string]bool{
-		"HATCH_HOOK_HOST":        true,
-		"HATCH_HOOK_PORT":        true,
-		"HATCH_APP_HOST":         true,
-		"HATCH_APP_PORT":         true,
-		"HATCH_ENV_FILE":         true,
-		"HATCH_READY_TIMEOUT_MS": true,
-		"HATCH_WORKDIR":          true,
+		"HATCH_HOOK_HOST": true,
+		"HATCH_HOOK_PORT": true,
+		"HATCH_ENV_FILE":  true,
+		"HATCH_WORKDIR":   true,
 	}
 )
 
 type config struct {
-	command        string
-	args           []string
-	baseEnv        map[string]string
-	hookHost       string
-	hookPort       int
-	appHost        string
-	appPort        int
-	envFile        string
-	readyTimeoutMs int
+	command  string
+	args     []string
+	baseEnv  map[string]string
+	hookHost string
+	hookPort int
+	envFile  string
 }
 
 type managedProcess struct {
@@ -300,27 +292,6 @@ func (s *supervisor) writeRuntimeEnvFile(overrides map[string]string) error {
 	return nil
 }
 
-func (s *supervisor) waitForReady(mp *managedProcess) error {
-	addr := net.JoinHostPort(s.cfg.appHost, strconv.Itoa(s.cfg.appPort))
-	deadline := time.Now().Add(time.Duration(s.cfg.readyTimeoutMs) * time.Millisecond)
-
-	for time.Now().Before(deadline) {
-		select {
-		case <-mp.done:
-			return fmt.Errorf("child process exited before port %d became ready (%s)", s.cfg.appPort, mp.statusSummary())
-		default:
-		}
-
-		conn, err := net.DialTimeout("tcp", addr, 250*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			return nil
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	return fmt.Errorf("timed out waiting for %s after %dms", addr, s.cfg.readyTimeoutMs)
-}
-
 func (s *supervisor) startWithEnv(overrides map[string]string) error {
 	s.startMu.Lock()
 	defer s.startMu.Unlock()
@@ -374,16 +345,9 @@ func (s *supervisor) startWithEnv(overrides map[string]string) error {
 	s.child = mp
 	s.stateMu.Unlock()
 
-	if err := s.waitForReady(mp); err != nil {
-		mp.stop(5 * time.Second)
-		s.stateMu.Lock()
-		if s.child == mp {
-			s.child = nil
-		}
-		s.stateMu.Unlock()
-		return err
-	}
-
+	// The /run hook has a hard 60s limit and a restored MicroVM starts from a cold disk, so the
+	// app's own startup is not awaited here: hatch keeps the first requests waiting until the app
+	// answers. An app that dies takes the wrapper (and so the MicroVM) down with it.
 	mp.armUnexpectedExit()
 	return nil
 }
@@ -494,10 +458,6 @@ func loadConfig(argv []string) (config, error) {
 	if hookHost == "" {
 		hookHost = "0.0.0.0"
 	}
-	appHost := strings.TrimSpace(baseEnv["HATCH_APP_HOST"])
-	if appHost == "" {
-		appHost = "127.0.0.1"
-	}
 	envFile, hasEnvFile := baseEnv["HATCH_ENV_FILE"]
 	if !hasEnvFile {
 		envFile = "/tmp/hatch-runtime-env.sh"
@@ -505,15 +465,12 @@ func loadConfig(argv []string) (config, error) {
 	envFile = strings.TrimSpace(envFile)
 
 	return config{
-		command:        argv[0],
-		args:           argv[1:],
-		baseEnv:        baseEnv,
-		hookHost:       hookHost,
-		hookPort:       parseIntEnv(baseEnv, 9000, "HATCH_HOOK_PORT"),
-		appHost:        appHost,
-		appPort:        parseIntEnv(baseEnv, 8080, "HATCH_APP_PORT", "APP_TARGET_PORT", "PORT"),
-		envFile:        envFile,
-		readyTimeoutMs: parseIntEnv(baseEnv, 55000, "HATCH_READY_TIMEOUT_MS"),
+		command:  argv[0],
+		args:     argv[1:],
+		baseEnv:  baseEnv,
+		hookHost: hookHost,
+		hookPort: parseIntEnv(baseEnv, 9000, "HATCH_HOOK_PORT"),
+		envFile:  envFile,
 	}, nil
 }
 

@@ -1,6 +1,8 @@
 import pg from "pg";
 import {
   applyConfigPatch,
+  applySecretKeys,
+  secretKeysJson,
   buildDestroyWebhookPayload,
   type CleanupKind,
   type CleanupRecord,
@@ -24,6 +26,7 @@ interface EnvRow {
   vm_created_at: string | null;
   metadata_json: string | null;
   config_json: string | null;
+  secret_keys_json: string | null;
   registered_at: string;
   updated_at: string;
 }
@@ -35,7 +38,7 @@ interface CleanupRow {
   retry_at: string;
 }
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 // The tables carry a prefix so that the store can share a database with an application.
 // Times are epoch milliseconds, as in the SQLite store.
@@ -51,6 +54,7 @@ CREATE TABLE hatch_envs (
   vm_created_at BIGINT,
   metadata_json TEXT,
   config_json TEXT,
+  secret_keys_json TEXT,
   registered_at BIGINT NOT NULL,
   updated_at BIGINT NOT NULL
 );
@@ -90,6 +94,7 @@ function toEnv(row: EnvRow): EnvRecord {
     vmCreatedAt: row.vm_created_at === null ? undefined : Number(row.vm_created_at),
     ...(metadata !== undefined ? { metadata } : {}),
     ...(configVars !== undefined ? { configVars } : {}),
+    ...(row.secret_keys_json !== null ? { secretKeys: JSON.parse(row.secret_keys_json) as string[] } : {}),
     registeredAt: Number(row.registered_at),
     updatedAt: Number(row.updated_at),
   };
@@ -171,6 +176,19 @@ export class PostgresStore implements Store {
         await db.query(
           "ALTER TABLE hatch_cleanups ADD CONSTRAINT hatch_cleanups_kind_check CHECK (kind IN ('microvm', 'image', 'webhook'))"
         );
+        version = 2;
+      }
+      if (version === 2) {
+        // Config Vars stored before there were two kinds could not be read back in the version
+        // before this one, so they all become secrets.
+        await db.query("ALTER TABLE hatch_envs ADD COLUMN secret_keys_json TEXT");
+        await db.query(
+          `UPDATE hatch_envs
+           SET secret_keys_json = (
+             SELECT json_agg(k ORDER BY k COLLATE "C")::text FROM json_object_keys(hatch_envs.config_json::json) AS k
+           )
+           WHERE config_json IS NOT NULL`
+        );
         await db.query("UPDATE hatch_schema_version SET version = $1", [SCHEMA_VERSION]);
       }
     });
@@ -230,12 +248,13 @@ export class PostgresStore implements Store {
       const hasConfigVars = params.configVars !== undefined;
       const configJson =
         params.configVars && Object.keys(params.configVars).length > 0 ? JSON.stringify(params.configVars) : null;
+      const secretJson = secretKeysJson(params.configVars, params.secretKeys);
       await db.query(
         `INSERT INTO hatch_envs (
            env_id, image_identifier, image_version, generation, zombie_at,
-           metadata_json, config_json, registered_at, updated_at
+           metadata_json, config_json, registered_at, updated_at, secret_keys_json
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $10)
          ON CONFLICT (env_id) DO UPDATE SET
            image_identifier = excluded.image_identifier,
            image_version = excluded.image_version,
@@ -246,6 +265,7 @@ export class PostgresStore implements Store {
            vm_created_at = NULL,
            metadata_json = excluded.metadata_json,
            config_json = CASE WHEN $9 THEN excluded.config_json ELSE hatch_envs.config_json END,
+           secret_keys_json = CASE WHEN $9 THEN excluded.secret_keys_json ELSE hatch_envs.secret_keys_json END,
            updated_at = excluded.updated_at`,
         [
           params.envId,
@@ -257,6 +277,7 @@ export class PostgresStore implements Store {
           configJson,
           params.now,
           hasConfigVars,
+          secretJson,
         ]
       );
       await db.query("DELETE FROM hatch_cleanups WHERE env_id = $1 AND kind = 'image' AND resource_id = $2", [
@@ -314,11 +335,12 @@ export class PostgresStore implements Store {
     patch: Record<string, string | null>,
     generation: string,
     now: number,
-    cleanupRetryAt: number
-  ): Promise<{ configVars: Record<string, string>; previousMicrovmId?: string } | undefined> {
+    cleanupRetryAt: number,
+    patchSecretKeys: readonly string[] = []
+  ): Promise<{ configVars: Record<string, string>; secretKeys: string[]; previousMicrovmId?: string } | undefined> {
     return this.transaction(async (db) => {
-      const { rows } = await db.query<{ microvm_id: string | null; config_json: string | null }>(
-        "SELECT microvm_id, config_json FROM hatch_envs WHERE env_id = $1 FOR UPDATE",
+      const { rows } = await db.query<{ microvm_id: string | null; config_json: string | null; secret_keys_json: string | null }>(
+        "SELECT microvm_id, config_json, secret_keys_json FROM hatch_envs WHERE env_id = $1 FOR UPDATE",
         [envId]
       );
       const current = rows[0];
@@ -326,18 +348,20 @@ export class PostgresStore implements Store {
       const currentConfig = current.config_json !== null ? (JSON.parse(current.config_json) as Record<string, string>) : undefined;
       const next = applyConfigPatch(currentConfig, patch);
       const configJson = Object.keys(next).length > 0 ? JSON.stringify(next) : null;
+      const currentSecretKeys = current.secret_keys_json !== null ? (JSON.parse(current.secret_keys_json) as string[]) : undefined;
+      const secretKeys = applySecretKeys(currentSecretKeys, patch, patchSecretKeys);
       const previousMicrovmId = current.microvm_id ?? undefined;
       if (previousMicrovmId) {
         await db.query(INSERT_CLEANUP, [envId, "microvm", previousMicrovmId, cleanupRetryAt]);
       }
       await db.query(
         `UPDATE hatch_envs
-         SET config_json = $1, generation = $2, updated_at = $3,
+         SET config_json = $1, generation = $2, updated_at = $3, secret_keys_json = $5,
              microvm_id = NULL, endpoint_url = NULL, vm_created_at = NULL
          WHERE env_id = $4`,
-        [configJson, generation, now, envId]
+        [configJson, generation, now, envId, secretKeysJson(next, secretKeys)]
       );
-      return { configVars: next, previousMicrovmId };
+      return { configVars: next, secretKeys, previousMicrovmId };
     });
   }
 

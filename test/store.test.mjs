@@ -252,7 +252,7 @@ for (const { name, open } of STORES) {
     await store.setVm("pr-1", "gen-1", vm("mvm-1"));
 
     const res1 = await store.patchConfigVars("pr-1", { A: "1", B: "2" }, "gen-2", T0 + 50, T0 + 100);
-    assert.deepEqual(res1, { configVars: { A: "1", B: "2" }, previousMicrovmId: "mvm-1" });
+    assert.deepEqual(res1, { configVars: { A: "1", B: "2" }, secretKeys: [], previousMicrovmId: "mvm-1" });
     const env1 = await store.getEnv("pr-1");
     assert.deepEqual(env1.configVars, { A: "1", B: "2" });
     assert.equal(env1.generation, "gen-2");
@@ -260,11 +260,43 @@ for (const { name, open } of STORES) {
     assert.equal(env1.microvmId, undefined);
 
     const res2 = await store.patchConfigVars("pr-1", { A: null, B: "3" }, "gen-3", T0 + 60, T0 + 100);
-    assert.deepEqual(res2, { configVars: { B: "3" }, previousMicrovmId: undefined });
+    assert.deepEqual(res2, { configVars: { B: "3" }, secretKeys: [], previousMicrovmId: undefined });
 
     const res3 = await store.patchConfigVars("pr-1", { B: null }, "gen-4", T0 + 70, T0 + 100);
-    assert.deepEqual(res3, { configVars: {}, previousMicrovmId: undefined });
+    assert.deepEqual(res3, { configVars: {}, secretKeys: [], previousMicrovmId: undefined });
     assert.equal((await store.getEnv("pr-1")).configVars, undefined);
+  });
+
+  storeTest("secret keys: a set key takes the kind it is set with, a removed key is forgotten, the rest keep theirs", async (store) => {
+    await store.registerEnv(registration({ configVars: { PLAIN: "p", TOKEN: "t" }, secretKeys: ["TOKEN", "NOT_SET"] }));
+    // Only names that have a value are kept.
+    assert.deepEqual((await store.getEnv("pr-1")).secretKeys, ["TOKEN"]);
+
+    // PLAIN becomes a secret, TOKEN is replaced as a readable var, NEW is added as a secret.
+    const res = await store.patchConfigVars(
+      "pr-1",
+      { PLAIN: "p2", TOKEN: "t2", NEW: "n" },
+      "gen-2",
+      T0 + 10,
+      T0 + 20,
+      ["PLAIN", "NEW"]
+    );
+    assert.deepEqual(res.secretKeys, ["NEW", "PLAIN"]);
+
+    // Keys the patch does not mention keep their kind; a removed secret is forgotten.
+    const res2 = await store.patchConfigVars("pr-1", { OTHER: "o", NEW: null }, "gen-3", T0 + 30, T0 + 40);
+    assert.deepEqual(res2.secretKeys, ["PLAIN"]);
+    const env = await store.getEnv("pr-1");
+    assert.deepEqual(env.configVars, { PLAIN: "p2", TOKEN: "t2", OTHER: "o" });
+    assert.deepEqual(env.secretKeys, ["PLAIN"]);
+
+    // Re-registering without Config Vars keeps both; with them, both are replaced.
+    await store.registerEnv(registration({ generation: "gen-4", now: T0 + 50 }));
+    assert.deepEqual((await store.getEnv("pr-1")).secretKeys, ["PLAIN"]);
+    await store.registerEnv(registration({ generation: "gen-5", now: T0 + 60, configVars: { ONLY: "1" } }));
+    const replaced = await store.getEnv("pr-1");
+    assert.deepEqual(replaced.configVars, { ONLY: "1" });
+    assert.equal(replaced.secretKeys, undefined);
   });
 
   storeTest("destroyEnv with enqueueWebhook queues webhook payload and cleanups order microvm -> image -> webhook", async (store) => {
@@ -386,7 +418,95 @@ test("sqlite store: migrates schema v1 to v2 preserving existing rows and allowi
   assert.deepEqual((await store.getEnv("pr-1")).configVars, { LOG_LEVEL: "debug" });
 });
 
+test("sqlite store: migrating schema v2 to v3 turns the Config Vars stored so far into secrets", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "hatch-v2-"));
+  const dbPath = join(dir, "hatch.db");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const legacy = new DatabaseSync(dbPath);
+  legacy.exec(`
+    CREATE TABLE envs (
+      env_id TEXT PRIMARY KEY,
+      image_identifier TEXT NOT NULL,
+      image_version TEXT,
+      generation TEXT NOT NULL,
+      zombie_at INTEGER NOT NULL,
+      microvm_id TEXT,
+      endpoint_url TEXT,
+      vm_created_at INTEGER,
+      metadata_json TEXT,
+      config_json TEXT,
+      registered_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE cleanups (
+      env_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('microvm', 'image', 'webhook')),
+      resource_id TEXT NOT NULL,
+      retry_at INTEGER NOT NULL,
+      PRIMARY KEY (env_id, kind, resource_id)
+    ) STRICT;
+    INSERT INTO envs (env_id, image_identifier, generation, zombie_at, config_json, registered_at, updated_at)
+      VALUES ('pr-1', 'img-1', 'gen-1', ${T0 + 1000}, '{"ZED":"z","DATABASE_URL":"postgres://x"}', ${T0}, ${T0}),
+             ('pr-2', 'img-2', 'gen-1', ${T0 + 1000}, NULL, ${T0}, ${T0});
+    PRAGMA user_version = 2;
+  `);
+  legacy.close();
+
+  const store = new SqliteStore(dbPath);
+  t.after(() => store.close());
+
+  const env = await store.getEnv("pr-1");
+  assert.deepEqual(env.configVars, { ZED: "z", DATABASE_URL: "postgres://x" });
+  assert.deepEqual(env.secretKeys, ["DATABASE_URL", "ZED"]);
+  assert.equal((await store.getEnv("pr-2")).secretKeys, undefined);
+});
+
 if (TEST_DATABASE_URL) {
+  test("postgres store: migrating schema v2 to v3 turns the Config Vars stored so far into secrets", async (t) => {
+    const schema = await createPostgresSchema();
+    t.after(() => schema.drop());
+
+    await schema.query(`
+      CREATE TABLE $schema.hatch_schema_version (version INTEGER NOT NULL);
+      INSERT INTO $schema.hatch_schema_version (version) VALUES (2);
+      CREATE TABLE $schema.hatch_envs (
+        env_id TEXT PRIMARY KEY,
+        image_identifier TEXT NOT NULL,
+        image_version TEXT,
+        generation TEXT NOT NULL,
+        zombie_at BIGINT NOT NULL,
+        microvm_id TEXT,
+        endpoint_url TEXT,
+        vm_created_at BIGINT,
+        metadata_json TEXT,
+        config_json TEXT,
+        registered_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+      );
+      CREATE TABLE $schema.hatch_cleanups (
+        seq BIGINT GENERATED ALWAYS AS IDENTITY,
+        env_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('microvm', 'image', 'webhook')),
+        resource_id TEXT NOT NULL,
+        retry_at BIGINT NOT NULL,
+        PRIMARY KEY (env_id, kind, resource_id)
+      );
+      INSERT INTO $schema.hatch_envs (env_id, image_identifier, generation, zombie_at, config_json, registered_at, updated_at)
+        VALUES ('pr-1', 'img-1', 'gen-1', ${T0 + 1000}, '{"ZED":"z","DATABASE_URL":"postgres://x"}', ${T0}, ${T0}),
+               ('pr-2', 'img-2', 'gen-1', ${T0 + 1000}, NULL, ${T0}, ${T0});
+    `);
+
+    const store = await PostgresStore.open(schema.url);
+    t.after(() => store.close());
+
+    assert.equal((await schema.query("SELECT version FROM $schema.hatch_schema_version")).rows[0].version, 3);
+    const env = await store.getEnv("pr-1");
+    assert.deepEqual(env.configVars, { ZED: "z", DATABASE_URL: "postgres://x" });
+    assert.deepEqual(env.secretKeys, ["DATABASE_URL", "ZED"]);
+    assert.equal((await store.getEnv("pr-2")).secretKeys, undefined);
+  });
+
   test("postgres store: migrates schema v1 to v2 preserving existing rows and allowing webhooks", async (t) => {
     const schema = await createPostgresSchema();
     t.after(() => schema.drop());
@@ -423,7 +543,7 @@ if (TEST_DATABASE_URL) {
     const store = await PostgresStore.open(schema.url);
     t.after(() => store.close());
 
-    assert.equal((await schema.query("SELECT version FROM $schema.hatch_schema_version")).rows[0].version, 2);
+    assert.equal((await schema.query("SELECT version FROM $schema.hatch_schema_version")).rows[0].version, 3);
     const env = await store.getEnv("pr-1");
     assert.equal(env.imageIdentifier, "img-1");
     assert.equal(env.metadata, undefined);

@@ -430,8 +430,16 @@ test("config API: GET and PATCH validate, merge, unset, enforce limits, and term
   );
   assert.equal((await w.api("/api/envs/pr-1/config", json({ vars: { A: "1" } }))).status, 405);
 
-  await w.api("/api/envs/pr-1/register", json({ imageIdentifier: "img-a", config: { A: "1" } }));
-  assert.deepEqual(await (await w.api("/api/envs/pr-1/config")).json(), { envId: "pr-1", vars: { A: "1" } });
+  // A key cannot be registered as both kinds.
+  assert.equal(
+    (await w.api("/api/envs/pr-1/register", json({ imageIdentifier: "img-a", config: { A: "1" }, secrets: { A: "2" } }))).status,
+    400
+  );
+  await w.api("/api/envs/pr-1/register", json({ imageIdentifier: "img-a", config: { A: "1" }, secrets: { TOKEN: "s3cr3t" } }));
+  // Readable vars come back with their values, secrets by name only.
+  const initial = await (await w.api("/api/envs/pr-1/config")).text();
+  assert.deepEqual(JSON.parse(initial), { envId: "pr-1", vars: { A: "1" }, secrets: ["TOKEN"] });
+  assert.doesNotMatch(initial, /s3cr3t/);
 
   await w.environments.serve("pr-1", { browserNavigation: false, retryable: true }, async () => ({
     status: 200,
@@ -441,14 +449,31 @@ test("config API: GET and PATCH validate, merge, unset, enforce limits, and term
   const patchRes = await w.api("/api/envs/pr-1/config", {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ vars: { A: null, B: "2" } }),
+    body: JSON.stringify({ vars: { A: null, B: "2" }, secrets: { TOKEN: "n3w", API_KEY: "k3y" } }),
   });
-  assert.deepEqual([patchRes.status, await patchRes.json()], [200, { ok: true, envId: "pr-1", vars: { B: "2" } }]);
+  const patchText = await patchRes.text();
+  assert.deepEqual(
+    [patchRes.status, JSON.parse(patchText)],
+    [200, { ok: true, envId: "pr-1", vars: { B: "2" }, secrets: ["API_KEY", "TOKEN"] }]
+  );
+  assert.doesNotMatch(patchText, /n3w|k3y/);
   assert.deepEqual(w.aws.terminated, ["mvm-1"]);
+
+  // Setting a key through the other field changes its kind; null removes it from either.
+  const moved = await w.api("/api/envs/pr-1/config", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ vars: { API_KEY: "now-readable" }, secrets: { B: "now-secret", TOKEN: null } }),
+  });
+  assert.deepEqual(await moved.json(), { ok: true, envId: "pr-1", vars: { API_KEY: "now-readable" }, secrets: ["B"] });
+  assert.deepEqual((await w.store.getEnv("pr-1")).configVars, { API_KEY: "now-readable", B: "now-secret" });
 
   // Validation errors
   for (const body of [
+    {},
     { vars: "bad" },
+    { secrets: "bad" },
+    { vars: { DUP: "1" }, secrets: { DUP: "2" } },
     { vars: { "bad-key": "1" } },
     { vars: { OK: 123 } },
     { vars: { NUL_BYTE: "a\u0000b" } },
@@ -463,7 +488,11 @@ test("config API: GET and PATCH validate, merge, unset, enforce limits, and term
     });
     assert.equal(res.status, 400, JSON.stringify(body).slice(0, 80));
   }
-  assert.deepEqual(await (await w.api("/api/envs/pr-1/config")).json(), { envId: "pr-1", vars: { B: "2" } });
+  assert.deepEqual(await (await w.api("/api/envs/pr-1/config")).json(), {
+    envId: "pr-1",
+    vars: { API_KEY: "now-readable" },
+    secrets: ["B"],
+  });
 });
 
 test("destroy notify query param and Admin UI destroy trigger teardown webhooks appropriately", async () => {
@@ -514,7 +543,8 @@ test("Admin UI: renders metadata, CloudWatch link, Restart button, and Config Va
       sourceUrl: "https://github.com/org/repo/pull/9",
       author: "alice",
     },
-    configVars: { SECRET_KEY: "super-secret" },
+    configVars: { LOG_LEVEL: "debug-level" },
+    secretVars: { SECRET_KEY: "super-secret" },
   });
 
   await w.environments.serve("pr-1", { browserNavigation: false, retryable: true }, async () => ({
@@ -547,8 +577,11 @@ test("Admin UI: renders metadata, CloudWatch link, Restart button, and Config Va
   assert.match(detailHtml, /\$252Faws\$252Flambda-microvms\$252Fapp-pr-1\$3FlogStreamNameFilter\$3Dmvm-1/);
   assert.match(detailHtml, /\/admin\/envs\/pr-1\/logs/);
   assert.match(detailHtml, /Restart MicroVM/);
-  assert.match(detailHtml, /Reveal 1 variable/);
+  // A readable var is shown with its value; a secret is listed without it.
+  assert.match(detailHtml, /LOG_LEVEL/);
+  assert.match(detailHtml, /debug-level/);
   assert.match(detailHtml, /SECRET_KEY/);
+  assert.doesNotMatch(detailHtml, /super-secret/);
 
   // CSRF rejects wrong origin on restart and config
   assert.equal(
@@ -587,7 +620,17 @@ test("Admin UI: renders metadata, CloudWatch link, Restart button, and Config Va
     body: "key=FEATURE_FLAG&value=enabled",
   });
   assert.equal(setRes.status, 303);
-  assert.deepEqual(await w.environments.getConfig("pr-1"), { SECRET_KEY: "super-secret", FEATURE_FLAG: "enabled" });
+  // With the "Sensitive" box ticked the value is stored as a secret.
+  await w.request("/admin/envs/pr-1/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: "http://api.localhost" },
+    body: "key=API_TOKEN&value=t0ken&sensitive=1",
+  });
+  assert.deepEqual(await w.environments.getConfig("pr-1"), {
+    vars: { FEATURE_FLAG: "enabled", LOG_LEVEL: "debug-level" },
+    secrets: ["API_TOKEN", "SECRET_KEY"],
+  });
+  assert.doesNotMatch(await (await w.request("/admin/envs/pr-1")).text(), /t0ken|super-secret/);
 
   const unsetRes = await w.request("/admin/envs/pr-1/config", {
     method: "POST",
@@ -595,7 +638,10 @@ test("Admin UI: renders metadata, CloudWatch link, Restart button, and Config Va
     body: "unset=SECRET_KEY",
   });
   assert.equal(unsetRes.status, 303);
-  assert.deepEqual(await w.environments.getConfig("pr-1"), { FEATURE_FLAG: "enabled" });
+  assert.deepEqual(await w.environments.getConfig("pr-1"), {
+    vars: { FEATURE_FLAG: "enabled", LOG_LEVEL: "debug-level" },
+    secrets: ["API_TOKEN"],
+  });
 });
 
 test("Admin UI: /logs viewer respects ADMIN_LOGS_ENABLED, escapes output, and hides AWS errors", async (t) => {

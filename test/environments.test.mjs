@@ -207,6 +207,111 @@ test("keeps a live MicroVM when its endpoint cannot be reached, and never replay
   assert.equal(w.aws.count("run"), 1);
 });
 
+// --- App still starting (the /run hook answers before the app listens) ---
+
+test("holds a request until the app in a fresh MicroVM answers", async () => {
+  const w = setup({ appStartGraceMs: 60_000, appStartPollIntervalMs: 1 });
+  await w.env.register("img-v1");
+  let calls = 0;
+  w.upstreamStatus = () => (++calls < 4 ? 502 : 200);
+
+  assert.equal(await w.request("/"), 200);
+  assert.equal(calls, 4);
+  assert.equal(w.discarded, 3);
+  assert.equal(w.aws.count("run"), 1);
+});
+
+test("shows the cold-start page to a browser while the app in a fresh MicroVM is starting", async () => {
+  const w = setup({ appStartGraceMs: 60_000, appStartPollIntervalMs: 1, coldStartLoadingPage: false });
+  await w.env.register("img-v1");
+  assert.equal(await w.request("/"), 200);
+
+  // Same MicroVM, now with the cold-start page switched on: a 502 is answered with that page.
+  const env = new PreviewEnvironment(ENV_ID, w.store, w.aws, {
+    ...ENV_OPTIONS,
+    appStartGraceMs: 60_000,
+    appStartPollIntervalMs: 1,
+  });
+  const outcome = await env.serve({ browserNavigation: true, retryable: true }, async () => ({
+    status: 502,
+    discard() {},
+  }));
+  assert.equal(outcome.kind, "starting");
+  assert.equal(w.aws.count("run"), 1);
+});
+
+test("passes on the 502 once the grace period for starting is over", async () => {
+  const w = setup({ appStartGraceMs: 30, appStartPollIntervalMs: 5 });
+  await w.env.register("img-v1");
+  w.upstreamStatus = () => 502;
+
+  assert.equal(await w.request("/"), 502);
+  assert.equal((await w.row()).microvmId, "mvm-1");
+  assert.equal(w.aws.count("run"), 1);
+});
+
+test("a MicroVM that stops while its app is starting counts as a failed boot", async (t) => {
+  const w = setup({ appStartGraceMs: 60_000, appStartPollIntervalMs: 1 });
+  const errors = t.mock.method(console, "error", () => {});
+  await w.env.register("img-v1");
+  w.upstreamStatus = () => 502;
+  let checks = 0;
+  w.aws.getMicroVmState = async () => (++checks < 3 ? "RUNNING" : "TERMINATED");
+
+  const outcome = await w.env.serve({ browserNavigation: false, retryable: true }, async () => ({
+    status: 502,
+    discard() {},
+  }));
+  assert.equal(outcome.kind, "unavailable");
+  assert.equal((await w.row()).microvmId, undefined);
+  assert.equal(errors.mock.callCount(), 1);
+
+  // The next request does not boot another MicroVM right away.
+  assert.equal(await w.request("/"), 502);
+  assert.equal(w.aws.count("run"), 1);
+});
+
+test("requests waiting for a starting app share the GetMicrovm calls and stop when the client goes away", async () => {
+  const w = setup({ appStartGraceMs: 60_000, appStartPollIntervalMs: 20 });
+  await w.env.register("img-v1");
+  let calls = 0;
+  w.upstreamStatus = () => (++calls <= 12 ? 502 : 200);
+
+  // Four requests wait through the same polls: the state is asked once per poll, not once per request.
+  const statuses = await Promise.all([1, 2, 3, 4].map(() => w.request("/")));
+  assert.deepEqual(statuses, [200, 200, 200, 200]);
+  assert.ok(w.aws.count("getState") <= 4, `GetMicrovm calls: ${w.aws.count("getState")}`);
+
+  // A second environment object has not seen the app answer; its client aborts while it waits.
+  const env = new PreviewEnvironment(ENV_ID, w.store, w.aws, { ...ENV_OPTIONS, appStartGraceMs: 60_000, appStartPollIntervalMs: 1 });
+  let attempts = 0;
+  const outcome = await env.serve({ browserNavigation: false, retryable: true }, async () => {
+    if (++attempts === 1) return { status: 502, discard() {} };
+    throw Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+  }).catch((err) => err);
+  assert.equal(attempts, 2);
+  assert.ok(outcome instanceof Error || outcome.kind === "unavailable");
+});
+
+test("the request that finds its MicroVM gone waits for the app of the replacement", async () => {
+  const w = setup({ appStartGraceMs: 60_000, appStartPollIntervalMs: 1 });
+  await w.env.register("img-v1");
+  assert.equal(await w.request("/warm"), 200);
+
+  w.aws.vmState = "TERMINATED";
+  let replacementCalls = 0;
+  const outcome = await w.env.serve({ browserNavigation: false, retryable: true }, async (target) => {
+    if (target.endpointUrl.includes("mvm-1")) throw new Error("connect ECONNREFUSED");
+    w.aws.vmState = "RUNNING";
+    return { status: ++replacementCalls < 3 ? 502 : 200, discard() {} };
+  });
+
+  assert.equal(outcome.kind, "upstream");
+  assert.equal(outcome.result.status, 200);
+  assert.equal(replacementCalls, 3);
+  assert.equal(w.aws.count("run"), 2);
+});
+
 // --- Concurrency & Races ---
 
 test("deduplicates concurrent RunMicrovm and JWE token requests", async () => {
@@ -1042,13 +1147,13 @@ test("restart: terminates running MicroVM, clears it, and boots a new MicroVM on
 test("patchConfig and register inject runHookPayload with HATCH_ENV_ID and HATCH_PREVIEW_URL", async () => {
   const w = setup({ previewBaseDomain: "preview.example.com" });
   assert.equal(await w.env.getConfig(), undefined);
-  assert.equal(await w.env.patchConfig({ FOO: "bar" }), undefined);
+  assert.equal(await w.env.patchConfig({ vars: { FOO: "bar" } }), undefined);
 
   await w.env.register("img-v1", "1", {
     metadata: { title: "PR 1", branch: "feat/config" },
     configVars: { API_URL: "https://staging.example", FEATURE: "on" },
   });
-  assert.deepEqual(await w.env.getConfig(), { API_URL: "https://staging.example", FEATURE: "on" });
+  assert.deepEqual(await w.env.getConfig(), { vars: { API_URL: "https://staging.example", FEATURE: "on" }, secrets: [] });
   const initialStatus = await w.env.status();
   assert.deepEqual(initialStatus.metadata, { title: "PR 1", branch: "feat/config" });
   assert.deepEqual(initialStatus.configKeys, ["API_URL", "FEATURE"]);
@@ -1068,8 +1173,8 @@ test("patchConfig and register inject runHookPayload with HATCH_ENV_ID and HATCH
   });
 
   // Patching terminates current VM, merges vars, and boots next VM with updated payload.
-  const patched = await w.env.patchConfig({ FEATURE: null, DEBUG: "true" });
-  assert.deepEqual(patched, { API_URL: "https://staging.example", DEBUG: "true" });
+  const patched = await w.env.patchConfig({ vars: { FEATURE: null }, secrets: { DEBUG: "true" } });
+  assert.deepEqual(patched, { vars: { API_URL: "https://staging.example" }, secrets: ["DEBUG"] });
   assert.deepEqual(w.aws.terminated, ["mvm-1"]);
   assert.deepEqual((await w.env.status()).configKeys, ["API_URL", "DEBUG"]);
 
@@ -1084,7 +1189,7 @@ test("patchConfig and register inject runHookPayload with HATCH_ENV_ID and HATCH
   });
 
   // Clearing all config vars still sends runHookPayload with HATCH_ENV_ID and HATCH_PREVIEW_URL.
-  await w.env.patchConfig({ API_URL: null, DEBUG: null });
+  await w.env.patchConfig({ vars: { API_URL: null, DEBUG: null } });
   assert.equal((await w.env.status()).configKeys, undefined);
   assert.equal(await w.request("/"), 200);
   assert.deepEqual(JSON.parse(w.aws.runParams[2].runHookPayload), {
@@ -1118,7 +1223,7 @@ test("provisionNewMicroVm: falls back without runHookPayload for hook-less image
   assert.notEqual(w.aws.runParams[0].clientToken, w.aws.runParams[1].clientToken);
 
   // Non-empty configVars: does NOT silently drop overrides; boot fails (502).
-  await w.env.patchConfig({ FEATURE: "on" });
+  await w.env.patchConfig({ vars: { FEATURE: "on" } });
   assert.equal(await w.request("/"), 502);
   assert.equal(w.aws.runParams.length, 3);
   assert.notEqual(w.aws.runParams[2].runHookPayload, undefined);
@@ -1135,8 +1240,8 @@ test("register and patchConfig reject config payloads exceeding 4096 bytes", asy
   assert.equal(await w.row(), undefined);
 
   await w.env.register("img-v1", undefined, { configVars: { SMALL: "ok" } });
-  await assert.rejects(w.env.patchConfig({ BIG: huge }), ConfigPayloadTooLargeError);
-  assert.deepEqual(await w.env.getConfig(), { SMALL: "ok" });
+  await assert.rejects(w.env.patchConfig({ secrets: { BIG: huge } }), ConfigPayloadTooLargeError);
+  assert.deepEqual((await w.row()).configVars, { SMALL: "ok" });
 });
 
 test("destroy: teardown webhook fires on admin/zombie destroy, skips api by default, and retries on failure", async (t) => {

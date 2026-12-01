@@ -20,7 +20,10 @@ export interface EnvRecord {
   endpointUrl?: string;
   vmCreatedAt?: number;
   metadata?: EnvMetadata;
+  /** Every Config Var, readable or secret. */
   configVars?: Record<string, string>;
+  /** The names in configVars whose values are write-only (never returned by the API or the admin UI). */
+  secretKeys?: string[];
   /** First registration (epoch ms). */
   registeredAt: number;
   /** Latest registration (epoch ms). */
@@ -46,7 +49,10 @@ export interface RegisterEnvParams {
   now: number;
   cleanupRetryAt: number;
   metadata?: EnvMetadata;
+  /** Replaces every Config Var when given; left as they are when omitted. */
   configVars?: Record<string, string>;
+  /** Which of configVars are secrets. Only read together with configVars. */
+  secretKeys?: readonly string[];
 }
 
 export interface VmRecord {
@@ -75,6 +81,32 @@ export function applyConfigPatch(
     }
   }
   return next;
+}
+
+/**
+ * The secret names after a patch: a key that is set takes the kind it is set with, a removed key
+ * is forgotten, and keys the patch does not mention keep their kind.
+ */
+export function applySecretKeys(
+  current: readonly string[] | undefined,
+  patch: Record<string, string | null>,
+  patchSecretKeys: readonly string[]
+): string[] {
+  const next = new Set(current ?? []);
+  for (const [key, value] of Object.entries(patch)) {
+    if (value !== null && patchSecretKeys.includes(key)) {
+      next.add(key);
+    } else {
+      next.delete(key);
+    }
+  }
+  return [...next].sort();
+}
+
+/** The column value for a set of secret names: only names that have a value, or NULL for none. */
+export function secretKeysJson(configVars: Record<string, string> | undefined, secretKeys: readonly string[] | undefined): string | null {
+  const kept = [...new Set(secretKeys ?? [])].filter((key) => configVars !== undefined && key in configVars).sort();
+  return kept.length > 0 ? JSON.stringify(kept) : null;
 }
 
 export function buildDestroyWebhookPayload(
@@ -132,6 +164,7 @@ export interface Store {
 
   /**
    * Merge runtime config var overrides, bump generation, and clear any running MicroVM.
+   * The keys of the patch listed in `patchSecretKeys` are stored as secrets, the others as readable.
    * Returns undefined when the environment is not registered.
    */
   patchConfigVars(
@@ -139,8 +172,9 @@ export interface Store {
     patch: Record<string, string | null>,
     generation: string,
     now: number,
-    cleanupRetryAt: number
-  ): Promise<{ configVars: Record<string, string>; previousMicrovmId?: string } | undefined>;
+    cleanupRetryAt: number,
+    patchSecretKeys?: readonly string[]
+  ): Promise<{ configVars: Record<string, string>; secretKeys: string[]; previousMicrovmId?: string } | undefined>;
 
   /**
    * Remove an environment and queue its MicroVM, image, and optional teardown webhook.

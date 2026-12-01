@@ -30,6 +30,7 @@ interface RegisterImagePayload {
   imageVersion?: unknown;
   metadata?: unknown;
   config?: unknown;
+  secrets?: unknown;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -73,23 +74,27 @@ function parseMetadata(raw: unknown): { ok: true; value: EnvMetadata | undefined
   return { ok: true, value: Object.keys(metadata).length > 0 ? metadata : undefined };
 }
 
+/** One map of Config Vars from a request body; `field` names it in error messages. Absent stays undefined. */
 function parseConfigMap(
   raw: unknown,
-  allowNull: false
+  allowNull: false,
+  field: string
 ): { ok: true; value: Record<string, string> | undefined } | { ok: false; error: string };
 function parseConfigMap(
   raw: unknown,
-  allowNull: true
-): { ok: true; value: Record<string, string | null> } | { ok: false; error: string };
+  allowNull: true,
+  field: string
+): { ok: true; value: Record<string, string | null> | undefined } | { ok: false; error: string };
 function parseConfigMap(
   raw: unknown,
-  allowNull: boolean
+  allowNull: boolean,
+  field: string
 ): { ok: true; value: Record<string, string | null> | undefined } | { ok: false; error: string } {
-  if (!allowNull && raw === undefined) {
+  if (raw === undefined) {
     return { ok: true, value: undefined };
   }
   if (!isPlainObject(raw)) {
-    return { ok: false, error: allowNull ? "vars must be an object" : "config must be an object" };
+    return { ok: false, error: `${field} must be an object` };
   }
 
   const result: Record<string, string | null> = {};
@@ -203,15 +208,20 @@ export function createApiApp(deps: AdminDeps): Hono {
       return c.json({ error: parsedMetadata.error }, 400);
     }
 
-    const parsedConfig = parseConfigMap(payload.config, false);
+    const parsedConfig = parseConfigMap(payload.config, false, "config");
     if (!parsedConfig.ok) {
       return c.json({ error: parsedConfig.error }, 400);
+    }
+    const parsedSecrets = parseConfigMap(payload.secrets, false, "secrets");
+    if (!parsedSecrets.ok) {
+      return c.json({ error: parsedSecrets.error }, 400);
     }
 
     try {
       await environments.register(envId, imageIdentifier, imageVersion || undefined, {
         metadata: parsedMetadata.value,
         configVars: parsedConfig.value,
+        secretVars: parsedSecrets.value,
       });
     } catch (err) {
       if (err instanceof ConfigValidationError || err instanceof ConfigPayloadTooLargeError) {
@@ -236,18 +246,19 @@ export function createApiApp(deps: AdminDeps): Hono {
 
   app.get("/api/envs/:envId/config", async (c) => {
     const envId = c.req.param("envId");
-    const vars = await environments.getConfig(envId);
-    if (!vars) {
+    // Readable vars with their values; secrets by name only.
+    const view = await environments.getConfig(envId);
+    if (!view) {
       return c.json({ error: "Environment is not registered" }, 404);
     }
-    return c.json({ envId, vars });
+    return c.json({ envId, vars: view.vars, secrets: view.secrets });
   });
 
   app.patch("/api/envs/:envId/config", async (c) => {
     const envId = c.req.param("envId");
-    let payload: { vars?: unknown };
+    let payload: { vars?: unknown; secrets?: unknown };
     try {
-      payload = await c.req.json<{ vars?: unknown }>();
+      payload = await c.req.json<{ vars?: unknown; secrets?: unknown }>();
     } catch {
       return c.json({ error: "Invalid JSON body" }, 400);
     }
@@ -255,17 +266,24 @@ export function createApiApp(deps: AdminDeps): Hono {
       return c.json({ error: "JSON body must be an object" }, 400);
     }
 
-    const parsedVars = parseConfigMap(payload.vars, true);
+    const parsedVars = parseConfigMap(payload.vars, true, "vars");
     if (!parsedVars.ok) {
       return c.json({ error: parsedVars.error }, 400);
     }
+    const parsedSecrets = parseConfigMap(payload.secrets, true, "secrets");
+    if (!parsedSecrets.ok) {
+      return c.json({ error: parsedSecrets.error }, 400);
+    }
+    if (!parsedVars.value && !parsedSecrets.value) {
+      return c.json({ error: "vars or secrets must be an object" }, 400);
+    }
 
     try {
-      const updated = await environments.patchConfig(envId, parsedVars.value);
+      const updated = await environments.patchConfig(envId, { vars: parsedVars.value, secrets: parsedSecrets.value });
       if (!updated) {
         return c.json({ error: "Environment is not registered" }, 404);
       }
-      return c.json({ ok: true, envId, vars: updated });
+      return c.json({ ok: true, envId, vars: updated.vars, secrets: updated.secrets });
     } catch (err) {
       if (err instanceof ConfigValidationError || err instanceof ConfigPayloadTooLargeError) {
         return c.json({ error: err.message }, 400);

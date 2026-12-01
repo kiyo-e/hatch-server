@@ -64,6 +64,19 @@ test.before(async () => {
   });
 });
 
+// /run answers as soon as the app is spawned, so the app may not be listening yet.
+async function fetchAppJson(port, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      return await (await fetch(`http://127.0.0.1:${port}/`)).json();
+    } catch (err) {
+      if (Date.now() > deadline) throw err;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+}
+
 test.after(async () => {
   if (buildDir) {
     await rm(buildDir, { recursive: true, force: true });
@@ -84,7 +97,7 @@ test(
       childScript,
       `
 import http from "node:http";
-const port = Number(process.env.HATCH_APP_PORT);
+const port = Number(process.env.APP_PORT);
 const srv = http.createServer((_req, res) => {
   res.writeHead(200, { "Content-Type": "application/json" });
   res.end(JSON.stringify({
@@ -110,10 +123,8 @@ process.on("SIGTERM", () => srv.close(() => process.exit(0)));
         BAKED_VAR: "from-image",
         HATCH_HOOK_HOST: "127.0.0.1",
         HATCH_HOOK_PORT: String(hookPort),
-        HATCH_APP_HOST: "127.0.0.1",
-        HATCH_APP_PORT: String(appPort),
+        APP_PORT: String(appPort),
         HATCH_ENV_FILE: envFile,
-        HATCH_READY_TIMEOUT_MS: "5000",
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -147,13 +158,13 @@ process.on("SIGTERM", () => srv.close(() => process.exit(0)));
             TRICKY: trickyVal,
             HATCH_ENV_ID: "pr-1",
             HATCH_ENV_FILE: forbiddenEnvFile,
-            HATCH_APP_PORT: "1",
+            HATCH_HOOK_PORT: "1",
           },
         }),
       }),
     });
     assert.equal(res1.status, 200);
-    const body1 = await (await fetch(`http://127.0.0.1:${appPort}/`)).json();
+    const body1 = await fetchAppJson(appPort);
     assert.equal(body1.FEATURE_X, "on");
     assert.equal(body1.BAKED_VAR, "overridden");
     assert.equal(body1.TRICKY, trickyVal);
@@ -198,7 +209,7 @@ process.on("SIGTERM", () => srv.close(() => process.exit(0)));
       body: JSON.stringify({ env: { HATCH_ENV_ID: "pr-2" } }),
     });
     assert.equal(res2.status, 200);
-    const body2 = await (await fetch(`http://127.0.0.1:${appPort}/`)).json();
+    const body2 = await fetchAppJson(appPort);
     assert.equal(body2.FEATURE_X, null);
     assert.equal(body2.BAKED_VAR, "from-image");
     assert.equal(body2.HATCH_ENV_ID, "pr-2");
@@ -237,7 +248,7 @@ test("hatch-run-hook (Go binary): exits wrapper when running child crashes unexp
     childScript,
     `
 import http from "node:http";
-const port = Number(process.env.HATCH_APP_PORT);
+const port = Number(process.env.APP_PORT);
 const srv = http.createServer((req, res) => {
   if (req.url === "/crash") {
     res.writeHead(200);
@@ -259,10 +270,8 @@ srv.listen(port, "127.0.0.1");
       ...process.env,
       HATCH_HOOK_HOST: "127.0.0.1",
       HATCH_HOOK_PORT: String(hookPort),
-      HATCH_APP_HOST: "127.0.0.1",
-      HATCH_APP_PORT: String(appPort),
+      APP_PORT: String(appPort),
       HATCH_ENV_FILE: "none",
-      HATCH_READY_TIMEOUT_MS: "5000",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -282,6 +291,13 @@ srv.listen(port, "127.0.0.1");
   assert.equal(res.status, 200);
 
   const wrapperExit = new Promise((resolveExit) => proc.once("exit", (code) => resolveExit(code)));
+  // Wait until the app listens, then make it crash.
+  for (const deadline = Date.now() + 5000; ; ) {
+    const up = await fetch(`http://127.0.0.1:${appPort}/`).then(() => true, () => false);
+    if (up) break;
+    assert.ok(Date.now() < deadline, "app did not start listening");
+    await new Promise((r) => setTimeout(r, 25));
+  }
   await fetch(`http://127.0.0.1:${appPort}/crash`).catch(() => {});
   assert.equal(await wrapperExit, 42);
 });

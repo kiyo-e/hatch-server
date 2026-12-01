@@ -28,9 +28,56 @@ export const TERMINATION_POLL_INTERVAL_MS = 2 * 1000;
 // RunMicrovm returns while the MicroVM is still PENDING; allow up to 75s (60s max /run hook + restore margin).
 export const BOOT_WAIT_TIMEOUT_MS = 75 * 1000;
 export const BOOT_POLL_INTERVAL_MS = 500;
+// The /run hook answers before the app listens (it starts from a cold disk after the restore), so
+// for this long after a MicroVM is started a 502 from its proxy means "still starting".
+export const APP_START_GRACE_MS = 180 * 1000;
+export const APP_START_POLL_INTERVAL_MS = 2 * 1000;
 export const MAX_RUN_HOOK_PAYLOAD_BYTES = 4096;
 export const ENV_VAR_KEY_REGEX = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
 export const MAX_CONFIG_VARS_COUNT = 50;
+
+/** What register() accepts besides the image. */
+export interface RegisterOptions {
+  metadata?: EnvMetadata;
+  /** Readable Config Vars. */
+  configVars?: Record<string, string>;
+  /** Secret Config Vars: write-only. */
+  secretVars?: Record<string, string>;
+}
+
+interface StoredRegistration {
+  metadata?: EnvMetadata;
+  configVars?: Record<string, string>;
+  secretKeys?: string[];
+}
+
+/** A change to the Config Vars: a string sets a key, null removes it. */
+export interface ConfigPatch {
+  vars?: Record<string, string | null>;
+  secrets?: Record<string, string | null>;
+}
+
+/** The Config Vars as they may be shown: secrets appear by name only. */
+export interface ConfigView {
+  vars: Record<string, string>;
+  secrets: string[];
+}
+
+function configView(configVars: Record<string, string> | undefined, secretKeys: readonly string[] | undefined): ConfigView {
+  const secrets = new Set(secretKeys ?? []);
+  const vars: Record<string, string> = {};
+  for (const key of Object.keys(configVars ?? {}).sort()) {
+    if (!secrets.has(key)) vars[key] = configVars![key];
+  }
+  return { vars, secrets: [...secrets].filter((key) => configVars !== undefined && key in configVars).sort() };
+}
+
+function assertDisjointConfigKeys(vars: Record<string, unknown> | undefined, secrets: Record<string, unknown> | undefined): void {
+  const both = Object.keys(vars ?? {}).filter((key) => secrets !== undefined && key in secrets);
+  if (both.length > 0) {
+    throw new ConfigValidationError(`Config variable ${both[0]} is given both as a var and as a secret`);
+  }
+}
 
 export function buildRunHookPayload(
   envId: string,
@@ -72,6 +119,14 @@ export class StaleBootError extends Error {
   constructor() {
     super("Preview environment was re-registered or destroyed while the MicroVM was booting.");
     this.name = "StaleBootError";
+  }
+}
+
+/** Thrown when the MicroVM runs but its app does not listen yet, and the request is not held for it. */
+export class AppStartingError extends Error {
+  constructor() {
+    super("The app in the MicroVM is still starting.");
+    this.name = "AppStartingError";
   }
 }
 
@@ -191,6 +246,9 @@ export interface EnvironmentOptions {
   terminationPollIntervalMs?: number;
   bootWaitTimeoutMs?: number;
   bootPollIntervalMs?: number;
+  /** How long after a MicroVM is started a 502 from it is taken as "the app is still starting". */
+  appStartGraceMs?: number;
+  appStartPollIntervalMs?: number;
 }
 
 interface ActiveVm {
@@ -236,6 +294,9 @@ export class PreviewEnvironment {
   private tokenPromise: { microvmId: string; promise: Promise<string> } | null = null;
   private lastForcedTokenRefresh: { microvmId: string; at: number } | null = null;
   private vmStateCheck: { microvmId: string; at: number; promise: Promise<MicroVmLifecycleState> } | null = null;
+  private startupStateProbe: { microvmId: string; at: number; promise: Promise<MicroVmLifecycleState> } | null = null;
+  /** The MicroVMs whose app has answered a request, and so are past their startup (the latest few). */
+  private readonly appAnsweredVmIds = new Set<string>();
 
   /** Serializes register, destroy, and cleanup retries. */
   private exclusiveChain: Promise<void> = Promise.resolve();
@@ -259,8 +320,24 @@ export class PreviewEnvironment {
   async register(
     imageIdentifier: string,
     imageVersion?: string,
-    options?: { metadata?: EnvMetadata; configVars?: Record<string, string> }
+    registration?: RegisterOptions
   ): Promise<void> {
+    // Readable and secret Config Vars are stored as one set plus the names of the secret ones.
+    // Giving either kind replaces the whole set; giving neither keeps what is stored.
+    let options: StoredRegistration | undefined;
+    if (registration) {
+      const { metadata, configVars, secretVars } = registration;
+      if (configVars === undefined && secretVars === undefined) {
+        options = { metadata };
+      } else {
+        assertDisjointConfigKeys(configVars, secretVars);
+        options = {
+          metadata,
+          configVars: { ...configVars, ...secretVars },
+          secretKeys: Object.keys(secretVars ?? {}),
+        };
+      }
+    }
     if (options?.configVars && Object.keys(options.configVars).length > 0) {
       this.assertValidConfigVars(options.configVars);
     }
@@ -306,7 +383,7 @@ export class PreviewEnvironment {
   private async registerLocked(
     imageIdentifier: string,
     imageVersion: string | undefined,
-    options: { metadata?: EnvMetadata; configVars?: Record<string, string> } | undefined,
+    options: StoredRegistration | undefined,
     deletion: Promise<void> | null
   ): Promise<void> {
     if (deletion && (await deletion.then(() => true, () => false))) {
@@ -326,6 +403,7 @@ export class PreviewEnvironment {
       cleanupRetryAt: now + CLEANUP_RETRY_DELAY_MS,
       metadata: options?.metadata,
       configVars: options?.configVars,
+      secretKeys: options?.secretKeys,
     });
 
     if (previousMicrovmId) {
@@ -349,12 +427,25 @@ export class PreviewEnvironment {
     });
   }
 
-  async getConfig(): Promise<Record<string, string> | undefined> {
+  /**
+   * The Config Vars as they may be shown: readable ones with their values, secrets by name only.
+   * A secret's value goes to the MicroVM and is never handed back by the API or the admin UI.
+   */
+  async getConfig(): Promise<ConfigView | undefined> {
     const env = await this.store.getEnv(this.envId);
-    return env ? (env.configVars ?? {}) : undefined;
+    return env ? configView(env.configVars, env.secretKeys) : undefined;
   }
 
-  async patchConfig(patch: Record<string, string | null>): Promise<Record<string, string> | undefined> {
+  /**
+   * Set (string) or remove (null) Config Vars. A key set through `secrets` becomes a secret and one
+   * set through `vars` becomes readable, whatever it was before; `null` removes it from either.
+   */
+  async patchConfig(change: ConfigPatch): Promise<ConfigView | undefined> {
+    assertDisjointConfigKeys(change.vars, change.secrets);
+    const patch: Record<string, string | null> = { ...change.vars, ...change.secrets };
+    const patchSecretKeys = Object.entries(change.secrets ?? {})
+      .filter(([, value]) => value !== null)
+      .map(([key]) => key);
     for (const key of Object.keys(patch)) {
       if (!ENV_VAR_KEY_REGEX.test(key)) {
         throw new ConfigValidationError(`Invalid config variable key: ${key}`);
@@ -375,14 +466,15 @@ export class PreviewEnvironment {
         patch,
         randomUUID(),
         now,
-        now + CLEANUP_RETRY_DELAY_MS
+        now + CLEANUP_RETRY_DELAY_MS,
+        patchSecretKeys
       );
       if (!result) return undefined;
       this.vmRevision++;
       if (result.previousMicrovmId) {
         await this.processCleanups({ microvmIds: [result.previousMicrovmId], imageIdentifiers: [] });
       }
-      return result.configVars;
+      return configView(result.configVars, result.secretKeys);
     });
   }
 
@@ -544,6 +636,9 @@ export class PreviewEnvironment {
       if (err instanceof BootBackoffError) {
         return { kind: "unavailable", retryAfterSeconds: err.retryAfterSeconds };
       }
+      if (err instanceof AppStartingError) {
+        return { kind: "starting", retryAfterSeconds: COLD_START_RELOAD_SECONDS };
+      }
       // AWS error details stay in the log; viewers only learn that the preview is unavailable.
       console.error(`[env ${this.envId}] failed to serve request:`, err);
       return { kind: "unavailable", retryAfterSeconds: 5 };
@@ -567,7 +662,9 @@ export class PreviewEnvironment {
 
     // A request that cannot be replayed gets exactly one attempt, whatever comes back.
     if (!request.retryable) {
-      return forward({ endpointUrl: vm.endpointUrl, token, port });
+      const once = await forward({ endpointUrl: vm.endpointUrl, token, port });
+      this.noteAppAnswer(vm, once);
+      return once;
     }
 
     // `unreachable` is set instead of `result` when the endpoint could not be connected to at all.
@@ -587,6 +684,8 @@ export class PreviewEnvironment {
         result = await forward({ endpointUrl: vm.endpointUrl, token, port });
       }
     }
+    // Only now: a 403 that the proxy gave for a stale token is not an answer from the app.
+    this.noteAppAnswer(vm, result);
 
     // A MicroVM that is gone shows up as 410 / 404 / 502 from the proxy in front of it, or as an
     // endpoint that no longer accepts connections. Either way, ask AWS before replacing it.
@@ -594,17 +693,141 @@ export class PreviewEnvironment {
       const vmState = await this.checkVmState(vm.microvmId);
       if (vmState === "TERMINATED" || vmState === "TERMINATING" || vmState === "NOT_FOUND") {
         result?.discard();
+        if (this.appMayBeStarting(vm)) {
+          throw await this.appStartFailed(vm, env);
+        }
         await this.invalidateVm(vm.microvmId);
+        // The replacement's app is starting too, so its first answer gets the same treatment.
         const freshVm = await this.ensureRunningMicroVm();
         const freshToken = await this.getValidToken(freshVm.microvmId);
-        return forward({ endpointUrl: freshVm.endpointUrl, token: freshToken, port });
+        let fresh: T | undefined;
+        let freshUnreachable: unknown;
+        try {
+          fresh = await forward({ endpointUrl: freshVm.endpointUrl, token: freshToken, port });
+        } catch (err) {
+          freshUnreachable = err;
+        }
+        this.noteAppAnswer(freshVm, fresh);
+        return this.answerOrWaitForApp(request, freshVm, freshToken, fresh, freshUnreachable, forward, env);
       }
+    }
+
+    return this.answerOrWaitForApp(request, vm, token, result, unreachable, forward, env);
+  }
+
+  /**
+   * Pass on the MicroVM's answer, unless it says that the app is not listening yet: then a browser
+   * gets the cold-start page, which reloads by itself, and anything else is held until the app answers.
+   */
+  private async answerOrWaitForApp<T extends UpstreamResult>(
+    request: ServeRequest,
+    vm: ActiveVm,
+    token: string,
+    result: T | undefined,
+    unreachable: unknown,
+    forward: (target: UpstreamTarget) => Promise<T>,
+    env: EnvRecord
+  ): Promise<T> {
+    if ((!result || result.status === 502) && this.appMayBeStarting(vm)) {
+      result?.discard();
+      if (request.browserNavigation && this.options.coldStartLoadingPage) {
+        throw new AppStartingError();
+      }
+      return this.forwardOnceAppAnswers(vm, token, forward, env);
     }
 
     if (!result) {
       throw unreachable;
     }
     return result;
+  }
+
+  /**
+   * Whether the app in this MicroVM may not be listening yet: it was started recently and has not
+   * answered a request so far. (What has answered is only remembered in memory; after a restart of
+   * hatch, a young MicroVM counts as starting again until its next answer.)
+   */
+  private appMayBeStarting(vm: ActiveVm): boolean {
+    if (this.appAnsweredVmIds.has(vm.microvmId)) return false;
+    return Date.now() - vm.createdAt < (this.options.appStartGraceMs ?? APP_START_GRACE_MS);
+  }
+
+  /** Remember that the app answered. 502, 404 and 410 may come from the proxy in front of it instead. */
+  private noteAppAnswer(vm: ActiveVm, result: UpstreamResult | undefined): void {
+    if (result && result.status !== 502 && result.status !== 404 && result.status !== 410) {
+      this.appAnsweredVmIds.add(vm.microvmId);
+      // A late answer from a MicroVM that was already replaced must not push out the current one.
+      if (this.appAnsweredVmIds.size > 8) {
+        this.appAnsweredVmIds.delete(this.appAnsweredVmIds.values().next().value!);
+      }
+    }
+  }
+
+  /**
+   * Send the request again every few seconds until the app answers. When the grace period ends,
+   * the last answer (or connection error) is passed on as it is.
+   */
+  private async forwardOnceAppAnswers<T extends UpstreamResult>(
+    vm: ActiveVm,
+    token: string,
+    forward: (target: UpstreamTarget) => Promise<T>,
+    env: EnvRecord
+  ): Promise<T> {
+    const pollIntervalMs = this.options.appStartPollIntervalMs ?? APP_START_POLL_INTERVAL_MS;
+    const deadline = vm.createdAt + (this.options.appStartGraceMs ?? APP_START_GRACE_MS);
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+
+      let result: T | undefined;
+      let unreachable: unknown;
+      try {
+        result = await forward({ endpointUrl: vm.endpointUrl, token, port: this.options.targetPort });
+      } catch (err) {
+        // The client went away: nobody is waiting for the answer any more.
+        if (err instanceof Error && err.name === "AbortError") throw err;
+        unreachable = err;
+      }
+      this.noteAppAnswer(vm, result);
+      // 404 and 410 may be the app's own answer, or the proxy's for a MicroVM that is gone.
+      const maybeGone = !result || result.status === 502 || result.status === 404 || result.status === 410;
+      if (result && !maybeGone) return result;
+
+      const state = await this.startupVmState(vm.microvmId, pollIntervalMs);
+      if (state === "TERMINATED" || state === "TERMINATING" || state === "NOT_FOUND") {
+        result?.discard();
+        throw await this.appStartFailed(vm, env);
+      }
+      if (result && result.status !== 502) return result;
+      if (Date.now() + pollIntervalMs > deadline) {
+        if (!result) throw unreachable;
+        return result;
+      }
+      result?.discard();
+    }
+  }
+
+  /** GetMicrovm for the requests waiting on one starting MicroVM: they share one call per poll interval. */
+  private startupVmState(microvmId: string, maxAgeMs: number): Promise<MicroVmLifecycleState> {
+    const cached = this.startupStateProbe;
+    if (cached && cached.microvmId === microvmId && Date.now() - cached.at < maxAgeMs) {
+      return cached.promise;
+    }
+    const promise = this.aws.getMicroVmState(microvmId).catch(() => "UNKNOWN" as const);
+    this.startupStateProbe = { microvmId, at: Date.now(), promise };
+    return promise;
+  }
+
+  /**
+   * The MicroVM stopped before its app ever answered: the app crashed while starting. Booting
+   * another one right away would crash the same way, so this counts as a failed boot.
+   */
+  private async appStartFailed(vm: ActiveVm, env: EnvRecord): Promise<BootBackoffError> {
+    // The backoff is in place before the MicroVM is forgotten, so that a request reading the
+    // environment in between does not boot the next one.
+    this.lastBootFailure = { generation: env.generation, at: Date.now() };
+    console.error(`[env ${this.envId}] MicroVM ${vm.microvmId} stopped while its app was starting`);
+    await this.invalidateVm(vm.microvmId);
+    return new BootBackoffError(Math.ceil(BOOT_FAILURE_BACKOFF_MS / 1000));
   }
 
   /**
@@ -1052,7 +1275,7 @@ export class Environments {
     envId: string,
     imageIdentifier: string,
     imageVersion?: string,
-    options?: { metadata?: EnvMetadata; configVars?: Record<string, string> }
+    options?: RegisterOptions
   ): Promise<void> {
     return this.env(envId).register(imageIdentifier, imageVersion, options);
   }
@@ -1061,12 +1284,12 @@ export class Environments {
     return this.env(envId).restart();
   }
 
-  getConfig(envId: string): Promise<Record<string, string> | undefined> {
+  getConfig(envId: string): Promise<ConfigView | undefined> {
     return this.env(envId).getConfig();
   }
 
-  patchConfig(envId: string, patch: Record<string, string | null>): Promise<Record<string, string> | undefined> {
-    return this.env(envId).patchConfig(patch);
+  patchConfig(envId: string, change: ConfigPatch): Promise<ConfigView | undefined> {
+    return this.env(envId).patchConfig(change);
   }
 
   destroy(envId: string, options?: { reason?: DestroyReason; notifyWebhook?: boolean }): Promise<void> {
