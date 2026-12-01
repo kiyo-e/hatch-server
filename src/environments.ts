@@ -295,8 +295,8 @@ export class PreviewEnvironment {
   private lastForcedTokenRefresh: { microvmId: string; at: number } | null = null;
   private vmStateCheck: { microvmId: string; at: number; promise: Promise<MicroVmLifecycleState> } | null = null;
   private startupStateProbe: { microvmId: string; at: number; promise: Promise<MicroVmLifecycleState> } | null = null;
-  /** The MicroVM whose app has answered a request, and so is past its startup. */
-  private appAnsweredVmId: string | null = null;
+  /** The MicroVMs whose app has answered a request, and so are past their startup (the latest few). */
+  private readonly appAnsweredVmIds = new Set<string>();
 
   /** Serializes register, destroy, and cleanup retries. */
   private exclusiveChain: Promise<void> = Promise.resolve();
@@ -676,8 +676,6 @@ export class PreviewEnvironment {
       unreachable = err;
     }
 
-    this.noteAppAnswer(vm, result);
-
     if (result?.status === 403) {
       const refreshed = await this.refreshTokenAfter403(vm.microvmId, token);
       if (refreshed) {
@@ -686,6 +684,8 @@ export class PreviewEnvironment {
         result = await forward({ endpointUrl: vm.endpointUrl, token, port });
       }
     }
+    // Only now: a 403 that the proxy gave for a stale token is not an answer from the app.
+    this.noteAppAnswer(vm, result);
 
     // A MicroVM that is gone shows up as 410 / 404 / 502 from the proxy in front of it, or as an
     // endpoint that no longer accepts connections. Either way, ask AWS before replacing it.
@@ -697,15 +697,39 @@ export class PreviewEnvironment {
           throw await this.appStartFailed(vm, env);
         }
         await this.invalidateVm(vm.microvmId);
+        // The replacement's app is starting too, so its first answer gets the same treatment.
         const freshVm = await this.ensureRunningMicroVm();
         const freshToken = await this.getValidToken(freshVm.microvmId);
-        return forward({ endpointUrl: freshVm.endpointUrl, token: freshToken, port });
+        let fresh: T | undefined;
+        let freshUnreachable: unknown;
+        try {
+          fresh = await forward({ endpointUrl: freshVm.endpointUrl, token: freshToken, port });
+        } catch (err) {
+          freshUnreachable = err;
+        }
+        this.noteAppAnswer(freshVm, fresh);
+        return this.answerOrWaitForApp(request, freshVm, freshToken, fresh, freshUnreachable, forward, env);
       }
     }
 
+    return this.answerOrWaitForApp(request, vm, token, result, unreachable, forward, env);
+  }
+
+  /**
+   * Pass on the MicroVM's answer, unless it says that the app is not listening yet: then a browser
+   * gets the cold-start page, which reloads by itself, and anything else is held until the app answers.
+   */
+  private async answerOrWaitForApp<T extends UpstreamResult>(
+    request: ServeRequest,
+    vm: ActiveVm,
+    token: string,
+    result: T | undefined,
+    unreachable: unknown,
+    forward: (target: UpstreamTarget) => Promise<T>,
+    env: EnvRecord
+  ): Promise<T> {
     if ((!result || result.status === 502) && this.appMayBeStarting(vm)) {
       result?.discard();
-      // A browser gets the cold-start page, which reloads by itself; anything else is held.
       if (request.browserNavigation && this.options.coldStartLoadingPage) {
         throw new AppStartingError();
       }
@@ -724,14 +748,18 @@ export class PreviewEnvironment {
    * hatch, a young MicroVM counts as starting again until its next answer.)
    */
   private appMayBeStarting(vm: ActiveVm): boolean {
-    if (this.appAnsweredVmId === vm.microvmId) return false;
+    if (this.appAnsweredVmIds.has(vm.microvmId)) return false;
     return Date.now() - vm.createdAt < (this.options.appStartGraceMs ?? APP_START_GRACE_MS);
   }
 
   /** Remember that the app answered. 502, 404 and 410 may come from the proxy in front of it instead. */
   private noteAppAnswer(vm: ActiveVm, result: UpstreamResult | undefined): void {
     if (result && result.status !== 502 && result.status !== 404 && result.status !== 410) {
-      this.appAnsweredVmId = vm.microvmId;
+      this.appAnsweredVmIds.add(vm.microvmId);
+      // A late answer from a MicroVM that was already replaced must not push out the current one.
+      if (this.appAnsweredVmIds.size > 8) {
+        this.appAnsweredVmIds.delete(this.appAnsweredVmIds.values().next().value!);
+      }
     }
   }
 

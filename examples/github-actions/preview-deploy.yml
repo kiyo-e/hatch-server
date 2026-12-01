@@ -146,12 +146,13 @@ jobs:
             "${API_BASE_URL}/api/envs/${ENV_ID}/config")"
           effective_db_url="${DATABASE_URL_BASE}/${DB_NAME}"
           if [ "$cfg_status" = "200" ]; then
-            # DATABASE_URL counts as set whether it is a readable var or a secret. Only a readable one
-            # can be used here; with a secret, the database is the one this workflow names.
-            has_db_url="$(jq -r '((.vars // {}) | has("DATABASE_URL")) or ((.secrets // []) | index("DATABASE_URL") != null)' "$cfg_file")"
+            # Only a readable DATABASE_URL is an override this workflow can follow. Otherwise the database
+            # is the one named here, and the Register step writes that URL as a secret again, so that
+            # the setup below and the app always use the same database.
+            has_db_url="$(jq -r '(.vars // {}) | has("DATABASE_URL")' "$cfg_file")"
             echo "env_exists=true" >> "$GITHUB_OUTPUT"
             echo "has_database_url=${has_db_url}" >> "$GITHUB_OUTPUT"
-            if [ "$(jq -r '(.vars // {}) | has("DATABASE_URL")' "$cfg_file")" = "true" ]; then
+            if [ "$has_db_url" = "true" ]; then
               effective_db_url="$(jq -r '.vars.DATABASE_URL' "$cfg_file")"
             fi
           elif [ "$cfg_status" = "404" ]; then
@@ -242,8 +243,9 @@ jobs:
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           # Seed DATABASE_URL as a secret Config Var on the first deploy for this PR (GET /config 404).
-          # For already-registered environments that predate runtime Config Vars (200 without DATABASE_URL),
-          # PATCH DATABASE_URL after registering so existing overrides are preserved.
+          # For an environment that already exists, write it again after registering unless a readable
+          # DATABASE_URL overrides it: a secret one cannot be read back, so it is kept equal to the URL
+          # the database setup above used.
           db_url="${DATABASE_URL_BASE}/${DB_NAME}"
           payload="$(jq -cn \
             --arg image "$IMAGE_ARN" \

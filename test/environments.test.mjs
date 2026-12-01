@@ -293,6 +293,25 @@ test("requests waiting for a starting app share the GetMicrovm calls and stop wh
   assert.ok(outcome instanceof Error || outcome.kind === "unavailable");
 });
 
+test("the request that finds its MicroVM gone waits for the app of the replacement", async () => {
+  const w = setup({ appStartGraceMs: 60_000, appStartPollIntervalMs: 1 });
+  await w.env.register("img-v1");
+  assert.equal(await w.request("/warm"), 200);
+
+  w.aws.vmState = "TERMINATED";
+  let replacementCalls = 0;
+  const outcome = await w.env.serve({ browserNavigation: false, retryable: true }, async (target) => {
+    if (target.endpointUrl.includes("mvm-1")) throw new Error("connect ECONNREFUSED");
+    w.aws.vmState = "RUNNING";
+    return { status: ++replacementCalls < 3 ? 502 : 200, discard() {} };
+  });
+
+  assert.equal(outcome.kind, "upstream");
+  assert.equal(outcome.result.status, 200);
+  assert.equal(replacementCalls, 3);
+  assert.equal(w.aws.count("run"), 2);
+});
+
 // --- Concurrency & Races ---
 
 test("deduplicates concurrent RunMicrovm and JWE token requests", async () => {
