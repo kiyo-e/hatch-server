@@ -294,6 +294,7 @@ export class PreviewEnvironment {
   private tokenPromise: { microvmId: string; promise: Promise<string> } | null = null;
   private lastForcedTokenRefresh: { microvmId: string; at: number } | null = null;
   private vmStateCheck: { microvmId: string; at: number; promise: Promise<MicroVmLifecycleState> } | null = null;
+  private startupStateProbe: { microvmId: string; at: number; promise: Promise<MicroVmLifecycleState> } | null = null;
   /** The MicroVM whose app has answered a request, and so is past its startup. */
   private appAnsweredVmId: string | null = null;
 
@@ -752,18 +753,21 @@ export class PreviewEnvironment {
       try {
         result = await forward({ endpointUrl: vm.endpointUrl, token, port: this.options.targetPort });
       } catch (err) {
+        // The client went away: nobody is waiting for the answer any more.
+        if (err instanceof Error && err.name === "AbortError") throw err;
         unreachable = err;
       }
-      if (result && result.status !== 502) {
-        this.noteAppAnswer(vm, result);
-        return result;
-      }
+      this.noteAppAnswer(vm, result);
+      // 404 and 410 may be the app's own answer, or the proxy's for a MicroVM that is gone.
+      const maybeGone = !result || result.status === 502 || result.status === 404 || result.status === 410;
+      if (result && !maybeGone) return result;
 
-      const state = await this.aws.getMicroVmState(vm.microvmId).catch(() => "UNKNOWN" as const);
+      const state = await this.startupVmState(vm.microvmId, pollIntervalMs);
       if (state === "TERMINATED" || state === "TERMINATING" || state === "NOT_FOUND") {
         result?.discard();
         throw await this.appStartFailed(vm, env);
       }
+      if (result && result.status !== 502) return result;
       if (Date.now() + pollIntervalMs > deadline) {
         if (!result) throw unreachable;
         return result;
@@ -772,14 +776,27 @@ export class PreviewEnvironment {
     }
   }
 
+  /** GetMicrovm for the requests waiting on one starting MicroVM: they share one call per poll interval. */
+  private startupVmState(microvmId: string, maxAgeMs: number): Promise<MicroVmLifecycleState> {
+    const cached = this.startupStateProbe;
+    if (cached && cached.microvmId === microvmId && Date.now() - cached.at < maxAgeMs) {
+      return cached.promise;
+    }
+    const promise = this.aws.getMicroVmState(microvmId).catch(() => "UNKNOWN" as const);
+    this.startupStateProbe = { microvmId, at: Date.now(), promise };
+    return promise;
+  }
+
   /**
    * The MicroVM stopped before its app ever answered: the app crashed while starting. Booting
    * another one right away would crash the same way, so this counts as a failed boot.
    */
   private async appStartFailed(vm: ActiveVm, env: EnvRecord): Promise<BootBackoffError> {
-    await this.invalidateVm(vm.microvmId);
-    console.error(`[env ${this.envId}] MicroVM ${vm.microvmId} stopped while its app was starting`);
+    // The backoff is in place before the MicroVM is forgotten, so that a request reading the
+    // environment in between does not boot the next one.
     this.lastBootFailure = { generation: env.generation, at: Date.now() };
+    console.error(`[env ${this.envId}] MicroVM ${vm.microvmId} stopped while its app was starting`);
+    await this.invalidateVm(vm.microvmId);
     return new BootBackoffError(Math.ceil(BOOT_FAILURE_BACKOFF_MS / 1000));
   }
 

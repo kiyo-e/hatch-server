@@ -271,6 +271,28 @@ test("a MicroVM that stops while its app is starting counts as a failed boot", a
   assert.equal(w.aws.count("run"), 1);
 });
 
+test("requests waiting for a starting app share the GetMicrovm calls and stop when the client goes away", async () => {
+  const w = setup({ appStartGraceMs: 60_000, appStartPollIntervalMs: 20 });
+  await w.env.register("img-v1");
+  let calls = 0;
+  w.upstreamStatus = () => (++calls <= 12 ? 502 : 200);
+
+  // Four requests wait through the same polls: the state is asked once per poll, not once per request.
+  const statuses = await Promise.all([1, 2, 3, 4].map(() => w.request("/")));
+  assert.deepEqual(statuses, [200, 200, 200, 200]);
+  assert.ok(w.aws.count("getState") <= 4, `GetMicrovm calls: ${w.aws.count("getState")}`);
+
+  // A second environment object has not seen the app answer; its client aborts while it waits.
+  const env = new PreviewEnvironment(ENV_ID, w.store, w.aws, { ...ENV_OPTIONS, appStartGraceMs: 60_000, appStartPollIntervalMs: 1 });
+  let attempts = 0;
+  const outcome = await env.serve({ browserNavigation: false, retryable: true }, async () => {
+    if (++attempts === 1) return { status: 502, discard() {} };
+    throw Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+  }).catch((err) => err);
+  assert.equal(attempts, 2);
+  assert.ok(outcome instanceof Error || outcome.kind === "unavailable");
+});
+
 // --- Concurrency & Races ---
 
 test("deduplicates concurrent RunMicrovm and JWE token requests", async () => {
