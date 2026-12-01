@@ -1,8 +1,8 @@
 # Rebuilds and updates the preview environment on every PR open/update (example for application repositories).
 #
 #   1. Build the arm64 container image and push to ECR with a branch-based tag
-#   2. Create and seed the PR database using that image (must be idempotent)
-#   3. Create or update the per-PR MicroVM image (adds a new image version)
+#   2. Create and seed/migrate the PR database using that image (with any runtime Config Vars already set on hatch)
+#   3. Create or update the per-PR MicroVM image (auto-wrapped with /run hook for runtime Config Vars, release command, and shell access)
 #   4. Register the ARN with hatch (terminates old MicroVMs and boots the latest version on next request)
 #   5. Prune old MicroVM image versions
 #
@@ -10,10 +10,11 @@
 #   vars:    AWS_REGION, PREVIEW_CI_ROLE_ARN, PREVIEW_ECR_REPOSITORY, PREVIEW_ARTIFACT_BUCKET,
 #            PREVIEW_BUILD_ROLE_ARN, HATCH_API_BASE_URL, PREVIEW_BASE_DOMAIN,
 #            PREVIEW_DB_SETUP_COMMAND (optional, default: bin/rails db:prepare),
-#            PREVIEW_DB_POSTDEPLOY_COMMAND (optional), PREVIEW_DB_RELEASE_COMMAND (optional),
+#            PREVIEW_DB_POSTDEPLOY_COMMAND (optional),
+#            PREVIEW_DB_RELEASE_COMMAND (optional, default on boot: bin/rails db:migrate; set "none" to skip on boot),
 #            PREVIEW_EGRESS_CONNECTOR (optional), PREVIEW_REQUIRED_LABEL (optional)
 #   secrets: CI_WEBHOOK_SECRET, PREVIEW_DATABASE_URL_BASE (e.g. postgres://user:pass@db.example.internal:5432)
-#   files:   Copy examples/github-actions/scripts/*.sh to .github/hatch/
+#   files:   Copy examples/github-actions/scripts/* to .github/hatch/
 name: Deploy PR Preview
 
 on:
@@ -128,40 +129,94 @@ jobs:
         if: steps.pr.outputs.should_deploy == 'true'
         env:
           DATABASE_URL_BASE: ${{ secrets.PREVIEW_DATABASE_URL_BASE }}
+          CI_WEBHOOK_SECRET: ${{ secrets.CI_WEBHOOK_SECRET }}
+          API_BASE_URL: ${{ vars.HATCH_API_BASE_URL }}
+          PREVIEW_URL: https://${{ env.ENV_ID }}.${{ vars.PREVIEW_BASE_DOMAIN }}/
           SETUP_COMMAND: ${{ vars.PREVIEW_DB_SETUP_COMMAND || 'bin/rails db:prepare' }}
           POSTDEPLOY_COMMAND: ${{ vars.PREVIEW_DB_POSTDEPLOY_COMMAND }}
           RELEASE_COMMAND: ${{ vars.PREVIEW_DB_RELEASE_COMMAND }}
           APP_IMAGE: ${{ steps.image.outputs.local }}
         run: |
           cmd="$SETUP_COMMAND"
-          if [ -n "$POSTDEPLOY_COMMAND" ] || [ -n "$RELEASE_COMMAND" ]; then
+          if [ -n "$POSTDEPLOY_COMMAND" ] || ( [ -n "$RELEASE_COMMAND" ] && [ "$RELEASE_COMMAND" != "none" ] ); then
             sudo apt-get install -y -qq postgresql-client >/dev/null
             exists="$(psql "${DATABASE_URL_BASE}/postgres" -Atqc "SELECT 1 FROM pg_database WHERE datname = '${DB_NAME}'")"
             if [ "$exists" = "1" ]; then
-              cmd="${RELEASE_COMMAND:-bin/rails db:migrate}"
+              if [ "$RELEASE_COMMAND" = "none" ]; then
+                cmd="bin/rails db:migrate"
+              else
+                cmd="${RELEASE_COMMAND:-bin/rails db:migrate}"
+              fi
             else
               cmd="${POSTDEPLOY_COMMAND:-$SETUP_COMMAND}"
             fi
           fi
-          # The runner must be able to reach the database (use a self-hosted runner or ECS task if inside a VPC).
-          # shellcheck disable=SC2086
-          docker run --rm \
-            -e DATABASE_URL="${DATABASE_URL_BASE}/${DB_NAME}" \
-            -e RAILS_ENV=production -e SECRET_KEY_BASE_DUMMY=1 \
-            "$APP_IMAGE" $cmd
+
+          # Pull any runtime Config Vars already configured on hatch (404 on first PR deploy is normal).
+          cfg_file="$RUNNER_TEMP/hatch-config.json"
+          trap 'rm -f "$cfg_file"' EXIT
+          cfg_status="$(curl -sS -o "$cfg_file" -w '%{http_code}' \
+            -H "X-CI-Secret: ${CI_WEBHOOK_SECRET}" \
+            "${API_BASE_URL}/api/envs/${ENV_ID}/config")"
+          if [ "$cfg_status" != "200" ] && [ "$cfg_status" != "404" ]; then
+            echo "::error::Failed to fetch runtime Config Vars from hatch (HTTP ${cfg_status})" >&2
+            cat "$cfg_file" >&2 || true
+            exit 1
+          fi
+
+          # Pass Config Vars via `-e KEY` from an isolated subshell so multiline values work and secrets stay out of process args.
+          (
+            export HATCH_ENV_ID="$ENV_ID" HATCH_PREVIEW_URL="$PREVIEW_URL"
+            docker_env_args=(-e HATCH_ENV_ID -e HATCH_PREVIEW_URL)
+            if [ "$cfg_status" = "200" ]; then
+              while IFS= read -r -d '' kv; do
+                key="${kv%%=*}"
+                case "$key" in
+                  PATH|HOME|USER|DOCKER_*|AWS_*|RUNNER_*|DATABASE_URL) continue ;;
+                esac
+                export "$kv"
+                docker_env_args+=(-e "$key")
+              done < <(jq -j '.vars | to_entries[] | select(.key | test("^[A-Za-z_][A-Za-z0-9_]*$")) | "\(.key)=\(.value)\u0000"' "$cfg_file")
+            fi
+            rm -f "$cfg_file"
+            if [ -z "${SECRET_KEY_BASE:-}" ] && [ -z "${RAILS_MASTER_KEY:-}" ]; then
+              docker_env_args+=(-e SECRET_KEY_BASE_DUMMY=1)
+            fi
+            # The runner must be able to reach the database (use a self-hosted runner or ECS task if inside a VPC).
+            # shellcheck disable=SC2086
+            docker run --rm \
+              "${docker_env_args[@]}" \
+              -e DATABASE_URL="${DATABASE_URL_BASE}/${DB_NAME}" \
+              -e RAILS_ENV="${RAILS_ENV:-production}" \
+              "$APP_IMAGE" $cmd
+          )
 
       - name: Build the MicroVM image
         id: microvm
         if: steps.pr.outputs.should_deploy == 'true'
         env:
           CONTAINER_IMAGE: ${{ steps.image.outputs.pinned }}
+          LOCAL_IMAGE: ${{ steps.image.outputs.local }}
           ARTIFACT_BUCKET: ${{ vars.PREVIEW_ARTIFACT_BUCKET }}
           BUILD_ROLE_ARN: ${{ vars.PREVIEW_BUILD_ROLE_ARN }}
           EGRESS_CONNECTOR: ${{ vars.PREVIEW_EGRESS_CONNECTOR }}
           DATABASE_URL_BASE: ${{ secrets.PREVIEW_DATABASE_URL_BASE }}
+          PREVIEW_URL: https://${{ env.ENV_ID }}.${{ vars.PREVIEW_BASE_DOMAIN }}/
+          RELEASE_COMMAND: ${{ vars.PREVIEW_DB_RELEASE_COMMAND || 'bin/rails db:migrate' }}
         run: |
           # Passed as MicroVM image env vars (visible to IAM principals who can describe the image).
-          ENVIRONMENT_JSON="$(jq -cn --arg url "${DATABASE_URL_BASE}/${DB_NAME}" '{DATABASE_URL: $url}')"
+          # Runtime Config Vars set on hatch override these on /run without rebuilding the image,
+          # and HATCH_RELEASE_COMMAND runs with those overrides before starting the server.
+          ENVIRONMENT_JSON="$(jq -cn \
+            --arg url "${DATABASE_URL_BASE}/${DB_NAME}" \
+            --arg env_id "$ENV_ID" \
+            --arg preview_url "$PREVIEW_URL" \
+            --arg release_cmd "$RELEASE_COMMAND" \
+            '{
+              DATABASE_URL: $url,
+              HATCH_ENV_ID: $env_id,
+              HATCH_PREVIEW_URL: $preview_url
+            } + (if $release_cmd != "" and $release_cmd != "none" then {HATCH_RELEASE_COMMAND: $release_cmd} else {} end)')"
           export ENVIRONMENT_JSON
           .github/hatch/build-microvm-image.sh
 

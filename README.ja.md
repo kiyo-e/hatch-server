@@ -202,11 +202,13 @@ AWS の認証情報は、AWS 標準の認証チェーン（インスタンスロ
 1. `hatch` に `AWS_SHELL_INGRESS=true` を設定して、起動し直します。
 2. 対象の MicroVM を起動し直します（`POST /api/envs/<envId>/restart` または管理画面の「Restart MicroVM」ボタン）。シェル接続は MicroVM の起動時にしか付けられないため、設定の前から動いている MicroVM には入れません。
 3. `GET /api/envs/<envId>/status` の `microvmId` を調べ、Lambda のコンソールでその MicroVM を選んで「Connect」を押します。CLI から入る場合は、`aws lambda-microvms create-microvm-shell-auth-token --microvm-identifier <microvmId> --expiration-in-minutes 30` でトークンを発行します。
-4. シェルの中で、アプリのコンテナに入ります。
+4. シェルの中で、アプリのコンテナに入ります（[`build-microvm-image.sh`](examples/github-actions/scripts/build-microvm-image.sh) でビルドしたイメージでは、対話シェルへの実行時 Config Vars の自動読み込みと `hatch-exec` が組み込まれます）。
 
    ```bash
    ctr task ls
    ctr task exec -t --exec-id shell <タスクの ID> /bin/sh
+   # または Config Vars と WORKDIR を反映して直接コマンドを実行:
+   ctr task exec -t --exec-id console <タスクの ID> hatch-exec bin/rails console
    ```
 
 注意点は次のとおりです。
@@ -305,7 +307,13 @@ curl -X PATCH "https://api.preview.example.com/api/envs/pr-123/config" \
   -d '{"vars":{"FEATURE_FLAG":"true","OLD_VAR":null}}'
 ```
 
-`PATCH` は `vars` をマージし（`null` で削除）、generation を更新して稼働中の MicroVM を終了します。1 つ以上設定されている場合、次の `RunMicrovm` に `{"env":{"HATCH_ENV_ID":"pr-123","HATCH_PREVIEW_URL":"https://pr-123.preview.example.com/",...}}` が `runHookPayload` として渡されるため（最大 50 個、4,096 バイトまで）、イメージを作り直さずに Config Vars を反映できます。`runHookPayload` を受け取ってアプリを起動する依存なしの `/run` フックヘルパーは [`examples/github-actions/scripts/hatch-run-hook.mjs`](examples/github-actions/scripts/hatch-run-hook.mjs) を参照してください。
+`PATCH` は `vars` をマージし（`null` で削除）、generation を更新して稼働中の MicroVM を終了します。1 つ以上設定されている場合、次の `RunMicrovm` に `{"env":{"HATCH_ENV_ID":"pr-123","HATCH_PREVIEW_URL":"https://pr-123.preview.example.com/",...}}` が `runHookPayload` として渡されるため（最大 50 個、4,096 バイトまで）、イメージを作り直さずに Config Vars を反映できます。
+
+既定では [`build-microvm-image.sh`](examples/github-actions/scripts/build-microvm-image.sh) がアプリの `Dockerfile` を変更することなくコンテナイメージを自動でラップし、[`hatch-run-hook.mjs`](examples/github-actions/scripts/hatch-run-hook.mjs)（Node.js）と [`hatch-run-hook.rb`](examples/github-actions/scripts/hatch-run-hook.rb)（Ruby 標準ライブラリのみ。Node.js の無い Rails イメージでもそのまま動作）を組み込んでポート `9000` の `/ready`・`/run` フックを有効化します。`/run` の呼び出しごとにラッパーは次の処理を行います。
+
+1. `runHookPayload` の `env` を環境変数にマージする
+2. `/tmp/hatch-runtime-env.sh`（`0600`）を書き出し、`AWS_SHELL_INGRESS` で入った対話シェルや `hatch-exec`（`bin/rails console` など）にも同じ Config Vars を反映する
+3. アプリ起動前に `HATCH_RELEASE_COMMAND`（例: `bin/rails db:migrate`）を同じ Config Vars 付きで実行する
 
 ### 環境の破棄
 
@@ -334,11 +342,11 @@ curl -X DELETE "https://api.preview.example.com/api/envs/pr-123/destroy" \
 - **MicroVM イメージ**: PR ごとに 1 つの名前（`preview-pr-<番号>`）で作り、push のたびに `update-microvm-image` で新しいバージョンを足します。イメージの数は PR の数で済み（1 リージョン 100 個まで）、バージョンは新しい 2 つだけを残して消します（1 イメージ 50 個まで）。直前のバージョンは、`hatch` が終了させたばかりの MicroVM がまだ使っていることがあるため残します。`PREVIEW_REQUIRED_LABEL`（例: `preview`）を設定すると、そのラベルが付いた PR だけプレビューを作成できるため 100 個の上限を回避しやすく、ラベルを外すと `preview-cleanup.yml` が自動で片付けます。`preview-cleanup.yml` は `workflow_dispatch`（`pr_number` 指定）による手動実行にも対応しています。
 - `hatch` には同じ ARN を登録し直します。`hatch` は古い MicroVM を終了し、次のアクセスで最新のバージョンから起動します。
 - MicroVM は `arm64` なので、アプリのイメージは `arm64` でビルドします（例では arm64 のランナーを使います）。ベースのコンテナイメージは、公開イメージか同じアカウントの ECR から取得できるものに限られます。
-- MicroVM イメージは、アプリのイメージを digest で指定した `FROM` に、どのイメージから作ったかを書いた小さなファイルを `COPY` する Dockerfile から作ります。`FROM` だけで新しいレイヤーが無いと、OCI 形式で push したイメージ（`docker buildx` の既定）のビルドが `An unknown error occurred.` で失敗するためです。ビルドロールには、ECR から pull する権限が必要です。
+- [`build-microvm-image.sh`](examples/github-actions/scripts/build-microvm-image.sh) は、アプリのイメージを digest で指定した `FROM` にメタデータと `/run` フックラッパー（既定 `WRAP_RUN_HOOK=true`。元イメージの `ENTRYPOINT`・`CMD`・`WORKDIR`・`USER` を維持）を `COPY` した Dockerfile を自動生成し、`/ready`・`/run` フックを有効化してビルドします。ビルドロールには、ECR から pull する権限が必要です。
 
 ### DB のセットアップ
 
-既定では、ビルドしたアプリのイメージで `PREVIEW_DB_SETUP_COMMAND`（既定 `bin/rails db:prepare`）を実行します。初回作成と以降のマイグレーションでコマンドを分けたい場合は、`PREVIEW_DB_POSTDEPLOY_COMMAND`（DB が未作成のときに実行）および `PREVIEW_DB_RELEASE_COMMAND`（作成済みのときに実行、既定 `bin/rails db:migrate`）を設定してください。GitHub のランナーから DB に届く必要があります。届かない場合は、VPC 内のセルフホストランナーや ECS の one-off タスクで実行してください。
+既定では、CI 上で `GET /api/envs/:envId/config` から既存の実行時 Config Vars を取得したうえで、ビルドしたアプリのイメージで `PREVIEW_DB_SETUP_COMMAND`（既定 `bin/rails db:prepare`）を実行します。初回作成と以降のマイグレーションでコマンドを分けたい場合は、`PREVIEW_DB_POSTDEPLOY_COMMAND`（DB が未作成のときに実行）および `PREVIEW_DB_RELEASE_COMMAND`（既定 `bin/rails db:migrate`。MicroVM の `/run` 起動時にも実行時 Config Vars 付きでサーバー起動前に実行されます。起動時実行を省く場合は `none` を指定）を設定してください。GitHub のランナーから DB に届く必要があります。届かない場合は、VPC 内のセルフホストランナーや ECS の one-off タスクで実行してください。
 
 MicroVM から VPC 内の DB に接続するには、egress の Network Connector を作り、`PREVIEW_EGRESS_CONNECTOR`（イメージのビルド時）と `hatch` の `AWS_EGRESS_NETWORK_CONNECTORS`（実行時）に設定します。
 
@@ -348,7 +356,7 @@ PR のクローズや必須ラベルの解除時に片付けます。ただし�
 
 ### 設定
 
-1. 3 つのワークフローをアプリ側リポジトリの `.github/workflows/` に、`examples/github-actions/scripts/*.sh`（実行時 Config Vars を使う場合は `hatch-run-hook.mjs` も）を `.github/hatch/` にコピーします。
+1. 3 つのワークフローをアプリ側リポジトリの `.github/workflows/` に、`examples/github-actions/scripts/*` を `.github/hatch/` にコピーします。
 2. AWS に次のものを用意します（ポリシーの例は [`examples/aws/`](examples/aws/)）。
    - プレビュー専用の ECR リポジトリ（ライフサイクルは `ecr-lifecycle-policy.json`）
    - コード成果物用の S3 バケット（ライフサイクルは `s3-lifecycle-configuration.json`。成果物はイメージのビルドが終われば不要なので、PR を閉じたときに消し損ねても 7 日で消えます）
@@ -368,7 +376,7 @@ PR のクローズや必須ラベルの解除時に片付けます。ただし�
 | `PREVIEW_REQUIRED_LABEL` | vars（任意） | `preview`（ラベルによるオプトイン有効化） |
 | `PREVIEW_DB_SETUP_COMMAND` | vars（任意） | `bin/rails db:prepare` |
 | `PREVIEW_DB_POSTDEPLOY_COMMAND` | vars（任意） | `bin/rails db:prepare db:seed` |
-| `PREVIEW_DB_RELEASE_COMMAND` | vars（任意） | `bin/rails db:migrate` |
+| `PREVIEW_DB_RELEASE_COMMAND` | vars（任意） | `bin/rails db:migrate`（`none` で起動時 `/run` での実行を省略） |
 | `PREVIEW_EGRESS_CONNECTOR` | vars（任意） | egress の Network Connector の ARN |
 | `CI_WEBHOOK_SECRET` | secrets | `hatch` の `CI_WEBHOOK_SECRET` と同じ値 |
 | `PREVIEW_DATABASE_URL_BASE` | secrets | `postgres://user:pass@db.example.internal:5432`（データベース名なし） |

@@ -1,25 +1,37 @@
 #!/usr/bin/env node
 /**
- * Example AWS Lambda MicroVMs `/run` lifecycle hook wrapper.
+ * AWS Lambda MicroVMs `/run` lifecycle hook wrapper (Node.js).
  *
- * AWS Lambda MicroVMs invokes `POST /run` with `runHookPayload` (e.g. `{"env":{"HATCH_ENV_ID":"pr-1",...}}`)
- * before routing traffic to the application. This helper merges `payload.env` into the child
- * process environment, starts (or restarts) the target command, waits until its TCP port is
- * accepting connections, and replies `200 OK`.
+ * AWS Lambda MicroVMs invokes `POST /aws/lambda-microvms/runtime/v1/run` with `runHookPayload`
+ * (e.g. `{"env":{"HATCH_ENV_ID":"pr-1",...}}`) before routing traffic to the application.
+ * This wrapper:
+ *   1. Merges `payload.env` onto the container's initial environment
+ *   2. Atomically writes a mode-0600 POSIX shell env file (`HATCH_ENV_FILE`) so interactive
+ *      shells (`AWS_SHELL_INGRESS`) and `hatch-exec` inherit the exact runtime Config Vars
+ *   3. Runs an optional release/migration command (`HATCH_RELEASE_COMMAND`, e.g. `bin/rails db:migrate`)
+ *      with the merged environment before starting the server
+ *   4. Starts (or restarts) the target command, waits until its TCP port accepts connections,
+ *      and replies `200 OK`
  *
  * Usage:
  *   node hatch-run-hook.mjs -- bin/rails server -b 0.0.0.0 -p 8080
  *
  * Environment variables:
- *   HATCH_HOOK_HOST         Hook listener host (default: 127.0.0.1)
- *   HATCH_HOOK_PORT         Hook listener port (default: 9000)
- *   HATCH_APP_HOST          Application host to poll for readiness (default: 127.0.0.1)
- *   HATCH_APP_PORT          Application port to poll (default: APP_TARGET_PORT || PORT || 8080)
- *   HATCH_READY_TIMEOUT_MS  Readiness timeout in milliseconds (default: 30000)
+ *   HATCH_HOOK_HOST          Hook listener host (default: 0.0.0.0; AWS invokes hooks over guest netns)
+ *   HATCH_HOOK_PORT          Hook listener port (default: 9000)
+ *   HATCH_APP_HOST           Application host to poll for readiness (default: 127.0.0.1)
+ *   HATCH_APP_PORT           Application port to poll (default: APP_TARGET_PORT || PORT || 8080)
+ *   HATCH_ENV_FILE           POSIX shell file for shell/console sessions (default: /tmp/hatch-runtime-env.sh, "none" to disable)
+ *   HATCH_RELEASE_COMMAND    Optional release command run before starting the app (e.g. bin/rails db:migrate, "none" to skip)
+ *   HATCH_RELEASE_TIMEOUT_MS Release command timeout in milliseconds (default: 45000)
+ *   HATCH_READY_TIMEOUT_MS   Readiness timeout in milliseconds (default: 30000)
+ *   HATCH_RUN_TIMEOUT_MS     Overall /run budget in milliseconds (default: 55000)
  */
 import { spawn } from "node:child_process";
+import { chmodSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import { dirname } from "node:path";
 
 const rawArgs = process.argv.slice(2);
 const cmdArgs = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
@@ -29,38 +41,112 @@ if (cmdArgs.length === 0) {
 }
 
 const [command, ...args] = cmdArgs;
-const hookHost = process.env.HATCH_HOOK_HOST || "127.0.0.1";
-const hookPort = Number.parseInt(process.env.HATCH_HOOK_PORT ?? "9000", 10);
-const appHost = process.env.HATCH_APP_HOST || "127.0.0.1";
-const appPort = Number.parseInt(
-  process.env.HATCH_APP_PORT || process.env.APP_TARGET_PORT || process.env.PORT || "8080",
-  10
-);
-const readyTimeoutMs = Number.parseInt(process.env.HATCH_READY_TIMEOUT_MS ?? "30000", 10);
+const baseEnv = { ...process.env };
+const hookHost = baseEnv.HATCH_HOOK_HOST || "0.0.0.0";
+const hookPort = Number.parseInt(baseEnv.HATCH_HOOK_PORT ?? "9000", 10);
+const ENV_KEY_REGEX = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
+const MAX_BODY_BYTES = 65536;
 
 let child = null;
+let activeRelease = null;
 let starting = Promise.resolve();
+let writtenOverrideKeys = new Set();
 
-function stopChild(current) {
+function killGroup(proc, signal) {
+  if (!proc || !proc.pid) return;
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-proc.pid, signal);
+      return;
+    } catch {}
+  }
+  try {
+    proc.kill(signal);
+  } catch {}
+}
+
+function stopProcess(current) {
   if (!current || current.exitCode !== null || current.signalCode !== null) {
     return Promise.resolve();
   }
   return new Promise((resolve) => {
-    const force = setTimeout(() => {
-      try {
-        current.kill("SIGKILL");
-      } catch {}
-    }, 5000);
+    const force = setTimeout(() => killGroup(current, "SIGKILL"), 5000);
     current.once("exit", () => {
       clearTimeout(force);
       resolve();
     });
-    try {
-      current.kill("SIGTERM");
-    } catch {
-      clearTimeout(force);
-      resolve();
+    killGroup(current, "SIGTERM");
+  });
+}
+
+function shellSingleQuote(value) {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function writeRuntimeEnvFile(envFile, overrides) {
+  if (!envFile || envFile === "none") return;
+  const lines = ["# Generated by hatch-run-hook; do not edit."];
+  for (const prevKey of writtenOverrideKeys) {
+    if (!(prevKey in overrides)) {
+      if (Object.prototype.hasOwnProperty.call(baseEnv, prevKey) && typeof baseEnv[prevKey] === "string") {
+        lines.push(`export ${prevKey}=${shellSingleQuote(baseEnv[prevKey])}`);
+      } else {
+        lines.push(`unset ${prevKey}`);
+      }
     }
+  }
+  const nextKeys = new Set();
+  for (const [key, value] of Object.entries(overrides)) {
+    lines.push(`export ${key}=${shellSingleQuote(value)}`);
+    nextKeys.add(key);
+  }
+  lines.push("");
+
+  mkdirSync(dirname(envFile), { recursive: true, mode: 0o700 });
+  const tmpFile = `${envFile}.tmp.${process.pid}`;
+  try {
+    writeFileSync(tmpFile, lines.join("\n"), { encoding: "utf8", mode: 0o600 });
+    chmodSync(tmpFile, 0o600);
+    renameSync(tmpFile, envFile);
+    writtenOverrideKeys = nextKeys;
+  } catch (err) {
+    try {
+      unlinkSync(tmpFile);
+    } catch {}
+    throw err;
+  }
+}
+
+function runReleaseCommand(releaseCmd, env, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn("/bin/sh", ["-c", releaseCmd], {
+      env,
+      stdio: "inherit",
+      detached: process.platform !== "win32",
+    });
+    activeRelease = proc;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stopProcess(proc).catch(() => {});
+    }, timeoutMs);
+
+    proc.once("error", (err) => {
+      clearTimeout(timer);
+      if (activeRelease === proc) activeRelease = null;
+      reject(err);
+    });
+    proc.once("exit", (code, signal) => {
+      clearTimeout(timer);
+      if (activeRelease === proc) activeRelease = null;
+      if (timedOut) {
+        reject(new Error(`Release command timed out after ${timeoutMs}ms`));
+      } else if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`Release command failed (code=${code}, signal=${signal})`));
+      }
+    });
   });
 }
 
@@ -95,7 +181,16 @@ async function waitForReady(proc, host, port, timeoutMs) {
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
-    req.on("data", (chunk) => chunks.push(chunk));
+    let total = 0;
+    req.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) {
+        req.destroy();
+        reject(new Error("Payload too large"));
+        return;
+      }
+      chunks.push(chunk);
+    });
     req.on("end", () => {
       const raw = Buffer.concat(chunks).toString("utf8").trim();
       if (!raw) {
@@ -113,21 +208,47 @@ function readJsonBody(req) {
 }
 
 async function startWithEnv(overrides) {
-  await stopChild(child);
-  const env = { ...process.env };
-  for (const [key, value] of Object.entries(overrides)) {
-    if (typeof value === "string" && !key.includes("\0") && !value.includes("\0")) {
-      env[key] = value;
-    }
+  await stopProcess(child);
+  const env = { ...baseEnv, ...overrides };
+
+  const envFile = (env.HATCH_ENV_FILE ?? "/tmp/hatch-runtime-env.sh").trim();
+  writeRuntimeEnvFile(envFile, overrides);
+
+  const runBudgetMs = Number.parseInt(env.HATCH_RUN_TIMEOUT_MS ?? "55000", 10);
+  const runDeadline = Date.now() + runBudgetMs;
+
+  const releaseCmd = (env.HATCH_RELEASE_COMMAND ?? "").trim();
+  if (releaseCmd && releaseCmd !== "none") {
+    const releaseTimeoutMs = Math.min(
+      Number.parseInt(env.HATCH_RELEASE_TIMEOUT_MS ?? "45000", 10),
+      Math.max(1000, runDeadline - Date.now())
+    );
+    await runReleaseCommand(releaseCmd, env, releaseTimeoutMs);
   }
 
-  const proc = spawn(command, args, { env, stdio: "inherit" });
+  const appHost = env.HATCH_APP_HOST || "127.0.0.1";
+  const appPort = Number.parseInt(env.HATCH_APP_PORT || env.APP_TARGET_PORT || env.PORT || "8080", 10);
+  const readyTimeoutMs = Math.min(
+    Number.parseInt(env.HATCH_READY_TIMEOUT_MS ?? "30000", 10),
+    Math.max(1000, runDeadline - Date.now())
+  );
+
+  const proc = spawn(command, args, {
+    env,
+    stdio: "inherit",
+    detached: process.platform !== "win32",
+  });
   child = proc;
   proc.once("exit", () => {
     if (child === proc) child = null;
   });
 
-  await waitForReady(proc, appHost, appPort, readyTimeoutMs);
+  try {
+    await waitForReady(proc, appHost, appPort, readyTimeoutMs);
+  } catch (err) {
+    await stopProcess(proc);
+    throw err;
+  }
 }
 
 const RUNTIME_PREFIX = "/aws/lambda-microvms/runtime/v1";
@@ -147,8 +268,21 @@ function extractEnvOverrides(body) {
     const trimmed = body.runHookPayload.trim();
     payload = trimmed ? JSON.parse(trimmed) : {};
   }
-  if (payload && typeof payload === "object" && !Array.isArray(payload) && payload.env && typeof payload.env === "object" && !Array.isArray(payload.env)) {
-    return payload.env;
+  if (
+    payload &&
+    typeof payload === "object" &&
+    !Array.isArray(payload) &&
+    payload.env &&
+    typeof payload.env === "object" &&
+    !Array.isArray(payload.env)
+  ) {
+    const filtered = {};
+    for (const [key, value] of Object.entries(payload.env)) {
+      if (typeof value === "string" && ENV_KEY_REGEX.test(key) && !value.includes("\0")) {
+        filtered[key] = value;
+      }
+    }
+    return filtered;
   }
   return {};
 }
@@ -207,7 +341,8 @@ async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   await new Promise((resolve) => server.close(() => resolve()));
-  await stopChild(child);
+  await stopProcess(activeRelease);
+  await stopProcess(child);
   process.exit(0);
 }
 
