@@ -275,7 +275,7 @@ curl -X POST "https://api.preview.example.com/api/envs/pr-123/register" \
   }'
 ```
 
-`imageId` (alias for `imageIdentifier`), `imageVersion`, `metadata` (`title`, `branch`, `commitSha`, `sourceUrl`, `author`), and `config` (initial runtime Config Vars) are optional. Registering again is safe: the previous MicroVM is terminated, existing runtime Config Vars are preserved when `config` is omitted, and the next request boots the new image.
+`imageId` (alias for `imageIdentifier`), `imageVersion`, `metadata` (`title`, `branch`, `commitSha`, `sourceUrl`, `author`), and `config` (initial readable Config Vars), `secrets` (initial secret Config Vars) are optional. Registering again is safe: the previous MicroVM is terminated, existing runtime Config Vars are preserved when `config` is omitted, and the next request boots the new image.
 
 ### Check Status
 
@@ -307,7 +307,19 @@ curl -X PATCH "https://api.preview.example.com/api/envs/pr-123/config" \
   -d '{"vars":{"FEATURE_FLAG":"true","OLD_VAR":null}}'
 ```
 
-Config Var values are write-only. `GET` answers with the names that are set (`{"envId":"pr-123","keys":["FEATURE_FLAG"]}`), and so does the response to `PATCH`; the Admin UI lists the names and lets you replace or remove a value, but never shows one. The values only go to the MicroVM.
+Config Vars come in two kinds. A **var** is readable: `GET` returns it with its value and the Admin UI shows it. A **secret** is write-only: `GET` and the Admin UI list its name, and its value can be replaced or removed but never read back. Both reach the app the same way, as environment variables.
+
+```bash
+# {"envId":"pr-123","vars":{"FEATURE_FLAG":"true"},"secrets":["API_TOKEN"]}
+curl "https://api.preview.example.com/api/envs/pr-123/config" -H "X-CI-Secret: $CI_WEBHOOK_SECRET"
+
+curl -X PATCH "https://api.preview.example.com/api/envs/pr-123/config" \
+  -H "Content-Type: application/json" \
+  -H "X-CI-Secret: $CI_WEBHOOK_SECRET" \
+  -d '{"secrets":{"API_TOKEN":"..."}}'
+```
+
+Setting a key through `secrets` makes it a secret and setting it through `vars` makes it readable, whatever it was before; `null` in either removes it. A key cannot be given in both. The response to `PATCH` has the same shape as `GET`. On `register`, `config` sets readable vars and `secrets` sets secrets; giving either replaces the whole set, giving neither keeps it. In the Admin UI, new values are sensitive unless the "Sensitive" box is unticked. Config Vars stored by a version that did not have the two kinds are all treated as secrets.
 
 `PATCH` merges `vars` (`null` removes a key), bumps the environment generation, and terminates any running MicroVM. On every `RunMicrovm` call, `hatch` sends `runHookPayload` containing `{"env":{"HATCH_ENV_ID":"pr-123","HATCH_PREVIEW_URL":"https://pr-123.preview.example.com/",...}}` (max 50 keys, 4,096 bytes serialized), so Config Vars act as the single source of truth for runtime configuration without rebuilding the MicroVM image. (For backward compatibility with images built without a `/run` hook, `hatch` falls back to booting without `runHookPayload` only when no user Config Vars are set.)
 
@@ -347,7 +359,7 @@ Example workflows for your application repository are provided in [`examples/git
 
 ### Database Setup & Cleanup
 
-- By default, `PREVIEW_DB_SETUP_COMMAND` (default: `bin/rails db:prepare`) runs against the built container image in CI and must be idempotent. It gets the `DATABASE_URL` the workflow builds; Config Vars set on `hatch` are not passed to it, because their values cannot be read back. If you want separate first-boot creation/seeding vs. subsequent migration commands in CI, set `PREVIEW_DB_POSTDEPLOY_COMMAND` (runs when the PR database does not exist yet) and/or `PREVIEW_DB_RELEASE_COMMAND` (runs when it already exists; default `bin/rails db:migrate`). The GitHub runner must be able to reach the database (use a self-hosted runner or an ECS one-off task if the DB is in a private VPC).
+- By default, `PREVIEW_DB_SETUP_COMMAND` (default: `bin/rails db:prepare`) runs against the built container image in CI (with the readable Config Vars from `GET /api/envs/:envId/config`; secrets are not returned, so the command does not get them) and must be idempotent. If you want separate first-boot creation/seeding vs. subsequent migration commands in CI, set `PREVIEW_DB_POSTDEPLOY_COMMAND` (runs when the PR database does not exist yet) and/or `PREVIEW_DB_RELEASE_COMMAND` (runs when it already exists; default `bin/rails db:migrate`). The GitHub runner must be able to reach the database (use a self-hosted runner or an ECS one-off task if the DB is in a private VPC).
 - To let MicroVMs reach a VPC database, create an egress Network Connector and set `PREVIEW_EGRESS_CONNECTOR` (at image build time) and `AWS_EGRESS_NETWORK_CONNECTORS` in `hatch` (at runtime).
 - `preview-sweep.yml` runs daily to clean up databases and MicroVM images that remain if `preview-cleanup.yml` fails or an environment is destroyed via `ZOMBIE_TTL_DAYS` / the Admin UI.
 

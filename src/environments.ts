@@ -36,6 +36,49 @@ export const MAX_RUN_HOOK_PAYLOAD_BYTES = 4096;
 export const ENV_VAR_KEY_REGEX = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
 export const MAX_CONFIG_VARS_COUNT = 50;
 
+/** What register() accepts besides the image. */
+export interface RegisterOptions {
+  metadata?: EnvMetadata;
+  /** Readable Config Vars. */
+  configVars?: Record<string, string>;
+  /** Secret Config Vars: write-only. */
+  secretVars?: Record<string, string>;
+}
+
+interface StoredRegistration {
+  metadata?: EnvMetadata;
+  configVars?: Record<string, string>;
+  secretKeys?: string[];
+}
+
+/** A change to the Config Vars: a string sets a key, null removes it. */
+export interface ConfigPatch {
+  vars?: Record<string, string | null>;
+  secrets?: Record<string, string | null>;
+}
+
+/** The Config Vars as they may be shown: secrets appear by name only. */
+export interface ConfigView {
+  vars: Record<string, string>;
+  secrets: string[];
+}
+
+function configView(configVars: Record<string, string> | undefined, secretKeys: readonly string[] | undefined): ConfigView {
+  const secrets = new Set(secretKeys ?? []);
+  const vars: Record<string, string> = {};
+  for (const key of Object.keys(configVars ?? {}).sort()) {
+    if (!secrets.has(key)) vars[key] = configVars![key];
+  }
+  return { vars, secrets: [...secrets].filter((key) => configVars !== undefined && key in configVars).sort() };
+}
+
+function assertDisjointConfigKeys(vars: Record<string, unknown> | undefined, secrets: Record<string, unknown> | undefined): void {
+  const both = Object.keys(vars ?? {}).filter((key) => secrets !== undefined && key in secrets);
+  if (both.length > 0) {
+    throw new ConfigValidationError(`Config variable ${both[0]} is given both as a var and as a secret`);
+  }
+}
+
 export function buildRunHookPayload(
   envId: string,
   configVars: Record<string, string>,
@@ -274,8 +317,24 @@ export class PreviewEnvironment {
   async register(
     imageIdentifier: string,
     imageVersion?: string,
-    options?: { metadata?: EnvMetadata; configVars?: Record<string, string> }
+    registration?: RegisterOptions
   ): Promise<void> {
+    // Readable and secret Config Vars are stored as one set plus the names of the secret ones.
+    // Giving either kind replaces the whole set; giving neither keeps what is stored.
+    let options: StoredRegistration | undefined;
+    if (registration) {
+      const { metadata, configVars, secretVars } = registration;
+      if (configVars === undefined && secretVars === undefined) {
+        options = { metadata };
+      } else {
+        assertDisjointConfigKeys(configVars, secretVars);
+        options = {
+          metadata,
+          configVars: { ...configVars, ...secretVars },
+          secretKeys: Object.keys(secretVars ?? {}),
+        };
+      }
+    }
     if (options?.configVars && Object.keys(options.configVars).length > 0) {
       this.assertValidConfigVars(options.configVars);
     }
@@ -321,7 +380,7 @@ export class PreviewEnvironment {
   private async registerLocked(
     imageIdentifier: string,
     imageVersion: string | undefined,
-    options: { metadata?: EnvMetadata; configVars?: Record<string, string> } | undefined,
+    options: StoredRegistration | undefined,
     deletion: Promise<void> | null
   ): Promise<void> {
     if (deletion && (await deletion.then(() => true, () => false))) {
@@ -341,6 +400,7 @@ export class PreviewEnvironment {
       cleanupRetryAt: now + CLEANUP_RETRY_DELAY_MS,
       metadata: options?.metadata,
       configVars: options?.configVars,
+      secretKeys: options?.secretKeys,
     });
 
     if (previousMicrovmId) {
@@ -365,16 +425,24 @@ export class PreviewEnvironment {
   }
 
   /**
-   * The names of the Config Vars that are set. Their values are write-only: they go to the MicroVM
-   * and are never handed back, neither by the API nor by the admin UI.
+   * The Config Vars as they may be shown: readable ones with their values, secrets by name only.
+   * A secret's value goes to the MicroVM and is never handed back by the API or the admin UI.
    */
-  async getConfigKeys(): Promise<string[] | undefined> {
+  async getConfig(): Promise<ConfigView | undefined> {
     const env = await this.store.getEnv(this.envId);
-    return env ? Object.keys(env.configVars ?? {}).sort() : undefined;
+    return env ? configView(env.configVars, env.secretKeys) : undefined;
   }
 
-  /** Set (string) or remove (null) Config Vars; resolves with the names that are set afterwards. */
-  async patchConfig(patch: Record<string, string | null>): Promise<string[] | undefined> {
+  /**
+   * Set (string) or remove (null) Config Vars. A key set through `secrets` becomes a secret and one
+   * set through `vars` becomes readable, whatever it was before; `null` removes it from either.
+   */
+  async patchConfig(change: ConfigPatch): Promise<ConfigView | undefined> {
+    assertDisjointConfigKeys(change.vars, change.secrets);
+    const patch: Record<string, string | null> = { ...change.vars, ...change.secrets };
+    const patchSecretKeys = Object.entries(change.secrets ?? {})
+      .filter(([, value]) => value !== null)
+      .map(([key]) => key);
     for (const key of Object.keys(patch)) {
       if (!ENV_VAR_KEY_REGEX.test(key)) {
         throw new ConfigValidationError(`Invalid config variable key: ${key}`);
@@ -395,14 +463,15 @@ export class PreviewEnvironment {
         patch,
         randomUUID(),
         now,
-        now + CLEANUP_RETRY_DELAY_MS
+        now + CLEANUP_RETRY_DELAY_MS,
+        patchSecretKeys
       );
       if (!result) return undefined;
       this.vmRevision++;
       if (result.previousMicrovmId) {
         await this.processCleanups({ microvmIds: [result.previousMicrovmId], imageIdentifiers: [] });
       }
-      return Object.keys(result.configVars).sort();
+      return configView(result.configVars, result.secretKeys);
     });
   }
 
@@ -1140,7 +1209,7 @@ export class Environments {
     envId: string,
     imageIdentifier: string,
     imageVersion?: string,
-    options?: { metadata?: EnvMetadata; configVars?: Record<string, string> }
+    options?: RegisterOptions
   ): Promise<void> {
     return this.env(envId).register(imageIdentifier, imageVersion, options);
   }
@@ -1149,12 +1218,12 @@ export class Environments {
     return this.env(envId).restart();
   }
 
-  getConfigKeys(envId: string): Promise<string[] | undefined> {
-    return this.env(envId).getConfigKeys();
+  getConfig(envId: string): Promise<ConfigView | undefined> {
+    return this.env(envId).getConfig();
   }
 
-  patchConfig(envId: string, patch: Record<string, string | null>): Promise<string[] | undefined> {
-    return this.env(envId).patchConfig(patch);
+  patchConfig(envId: string, change: ConfigPatch): Promise<ConfigView | undefined> {
+    return this.env(envId).patchConfig(change);
   }
 
   destroy(envId: string, options?: { reason?: DestroyReason; notifyWebhook?: boolean }): Promise<void> {

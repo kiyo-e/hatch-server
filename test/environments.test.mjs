@@ -1105,15 +1105,14 @@ test("restart: terminates running MicroVM, clears it, and boots a new MicroVM on
 
 test("patchConfig and register inject runHookPayload with HATCH_ENV_ID and HATCH_PREVIEW_URL", async () => {
   const w = setup({ previewBaseDomain: "preview.example.com" });
-  assert.equal(await w.env.getConfigKeys(), undefined);
-  assert.equal(await w.env.patchConfig({ FOO: "bar" }), undefined);
+  assert.equal(await w.env.getConfig(), undefined);
+  assert.equal(await w.env.patchConfig({ vars: { FOO: "bar" } }), undefined);
 
   await w.env.register("img-v1", "1", {
     metadata: { title: "PR 1", branch: "feat/config" },
     configVars: { API_URL: "https://staging.example", FEATURE: "on" },
   });
-  assert.deepEqual(await w.env.getConfigKeys(), ["API_URL", "FEATURE"]);
-  assert.deepEqual((await w.row()).configVars, { API_URL: "https://staging.example", FEATURE: "on" });
+  assert.deepEqual(await w.env.getConfig(), { vars: { API_URL: "https://staging.example", FEATURE: "on" }, secrets: [] });
   const initialStatus = await w.env.status();
   assert.deepEqual(initialStatus.metadata, { title: "PR 1", branch: "feat/config" });
   assert.deepEqual(initialStatus.configKeys, ["API_URL", "FEATURE"]);
@@ -1133,8 +1132,8 @@ test("patchConfig and register inject runHookPayload with HATCH_ENV_ID and HATCH
   });
 
   // Patching terminates current VM, merges vars, and boots next VM with updated payload.
-  const patched = await w.env.patchConfig({ FEATURE: null, DEBUG: "true" });
-  assert.deepEqual(patched, ["API_URL", "DEBUG"]);
+  const patched = await w.env.patchConfig({ vars: { FEATURE: null }, secrets: { DEBUG: "true" } });
+  assert.deepEqual(patched, { vars: { API_URL: "https://staging.example" }, secrets: ["DEBUG"] });
   assert.deepEqual(w.aws.terminated, ["mvm-1"]);
   assert.deepEqual((await w.env.status()).configKeys, ["API_URL", "DEBUG"]);
 
@@ -1149,7 +1148,7 @@ test("patchConfig and register inject runHookPayload with HATCH_ENV_ID and HATCH
   });
 
   // Clearing all config vars still sends runHookPayload with HATCH_ENV_ID and HATCH_PREVIEW_URL.
-  await w.env.patchConfig({ API_URL: null, DEBUG: null });
+  await w.env.patchConfig({ vars: { API_URL: null, DEBUG: null } });
   assert.equal((await w.env.status()).configKeys, undefined);
   assert.equal(await w.request("/"), 200);
   assert.deepEqual(JSON.parse(w.aws.runParams[2].runHookPayload), {
@@ -1183,7 +1182,7 @@ test("provisionNewMicroVm: falls back without runHookPayload for hook-less image
   assert.notEqual(w.aws.runParams[0].clientToken, w.aws.runParams[1].clientToken);
 
   // Non-empty configVars: does NOT silently drop overrides; boot fails (502).
-  await w.env.patchConfig({ FEATURE: "on" });
+  await w.env.patchConfig({ vars: { FEATURE: "on" } });
   assert.equal(await w.request("/"), 502);
   assert.equal(w.aws.runParams.length, 3);
   assert.notEqual(w.aws.runParams[2].runHookPayload, undefined);
@@ -1200,7 +1199,7 @@ test("register and patchConfig reject config payloads exceeding 4096 bytes", asy
   assert.equal(await w.row(), undefined);
 
   await w.env.register("img-v1", undefined, { configVars: { SMALL: "ok" } });
-  await assert.rejects(w.env.patchConfig({ BIG: huge }), ConfigPayloadTooLargeError);
+  await assert.rejects(w.env.patchConfig({ secrets: { BIG: huge } }), ConfigPayloadTooLargeError);
   assert.deepEqual((await w.row()).configVars, { SMALL: "ok" });
 });
 

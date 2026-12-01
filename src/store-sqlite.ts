@@ -3,6 +3,8 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   applyConfigPatch,
+  applySecretKeys,
+  secretKeysJson,
   buildDestroyWebhookPayload,
   type CleanupKind,
   type CleanupRecord,
@@ -25,6 +27,7 @@ interface EnvRow {
   vm_created_at: number | null;
   metadata_json: string | null;
   config_json: string | null;
+  secret_keys_json: string | null;
   registered_at: number;
   updated_at: number;
 }
@@ -36,7 +39,7 @@ interface CleanupRow {
   retry_at: number;
 }
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 const SCHEMA = `
 CREATE TABLE envs (
@@ -50,6 +53,7 @@ CREATE TABLE envs (
   vm_created_at INTEGER,
   metadata_json TEXT,
   config_json TEXT,
+  secret_keys_json TEXT,
   registered_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 ) STRICT;
@@ -86,6 +90,15 @@ ALTER TABLE cleanups_v2 RENAME TO cleanups;
 CREATE INDEX cleanups_retry_at ON cleanups (retry_at);
 `;
 
+// Config Vars stored before there were two kinds could not be read back in the version before
+// this one, so they all become secrets.
+const MIGRATE_V2_TO_V3 = `
+ALTER TABLE envs ADD COLUMN secret_keys_json TEXT;
+UPDATE envs
+  SET secret_keys_json = (SELECT json_group_array(key) FROM (SELECT key FROM json_each(envs.config_json) ORDER BY key))
+  WHERE config_json IS NOT NULL;
+`;
+
 function toEnv(row: EnvRow): EnvRecord {
   const metadata = row.metadata_json !== null ? (JSON.parse(row.metadata_json) as EnvMetadata) : undefined;
   const configVars = row.config_json !== null ? (JSON.parse(row.config_json) as Record<string, string>) : undefined;
@@ -100,6 +113,7 @@ function toEnv(row: EnvRow): EnvRecord {
     vmCreatedAt: row.vm_created_at ?? undefined,
     ...(metadata !== undefined ? { metadata } : {}),
     ...(configVars !== undefined ? { configVars } : {}),
+    ...(row.secret_keys_json !== null ? { secretKeys: JSON.parse(row.secret_keys_json) as string[] } : {}),
     registeredAt: row.registered_at,
     updatedAt: row.updated_at,
   };
@@ -141,9 +155,10 @@ export class SqliteStore implements Store {
         this.db.exec(SCHEMA);
         this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       });
-    } else if (version === 1) {
+    } else if (version < SCHEMA_VERSION) {
       this.transaction(() => {
-        this.db.exec(MIGRATE_V1_TO_V2);
+        if (version === 1) this.db.exec(MIGRATE_V1_TO_V2);
+        this.db.exec(MIGRATE_V2_TO_V3);
         this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       });
     }
@@ -185,15 +200,16 @@ export class SqliteStore implements Store {
       const hasConfigVars = params.configVars !== undefined;
       const configJson =
         params.configVars && Object.keys(params.configVars).length > 0 ? JSON.stringify(params.configVars) : null;
+      const secretJson = secretKeysJson(params.configVars, params.secretKeys);
       this.db
         .prepare(
           `INSERT INTO envs (
              env_id, image_identifier, image_version, generation, zombie_at,
-             metadata_json, config_json, registered_at, updated_at
+             metadata_json, config_json, secret_keys_json, registered_at, updated_at
            )
            VALUES (
              :envId, :imageIdentifier, :imageVersion, :generation, :zombieAt,
-             :metadataJson, :configJson, :now, :now
+             :metadataJson, :configJson, :secretJson, :now, :now
            )
            ON CONFLICT (env_id) DO UPDATE SET
              image_identifier = excluded.image_identifier,
@@ -205,6 +221,7 @@ export class SqliteStore implements Store {
              vm_created_at = NULL,
              metadata_json = excluded.metadata_json,
              config_json = CASE WHEN :hasConfigVars = 1 THEN excluded.config_json ELSE envs.config_json END,
+             secret_keys_json = CASE WHEN :hasConfigVars = 1 THEN excluded.secret_keys_json ELSE envs.secret_keys_json END,
              updated_at = excluded.updated_at`
         )
         .run({
@@ -215,6 +232,7 @@ export class SqliteStore implements Store {
           zombieAt: params.zombieAt,
           metadataJson,
           configJson,
+          secretJson,
           hasConfigVars: hasConfigVars ? 1 : 0,
           now: params.now,
         });
@@ -268,25 +286,27 @@ export class SqliteStore implements Store {
     patch: Record<string, string | null>,
     generation: string,
     now: number,
-    cleanupRetryAt: number
-  ): Promise<{ configVars: Record<string, string>; previousMicrovmId?: string } | undefined> {
+    cleanupRetryAt: number,
+    patchSecretKeys: readonly string[] = []
+  ): Promise<{ configVars: Record<string, string>; secretKeys: string[]; previousMicrovmId?: string } | undefined> {
     return this.transaction(() => {
       const current = this.readEnv(envId);
       if (!current) return undefined;
       const next = applyConfigPatch(current.configVars, patch);
       const configJson = Object.keys(next).length > 0 ? JSON.stringify(next) : null;
+      const secretKeys = applySecretKeys(current.secretKeys, patch, patchSecretKeys);
       if (current.microvmId) {
         this.insertCleanup(envId, "microvm", current.microvmId, cleanupRetryAt);
       }
       this.db
         .prepare(
           `UPDATE envs
-           SET config_json = ?, generation = ?, updated_at = ?,
+           SET config_json = ?, secret_keys_json = ?, generation = ?, updated_at = ?,
                microvm_id = NULL, endpoint_url = NULL, vm_created_at = NULL
            WHERE env_id = ?`
         )
-        .run(configJson, generation, now, envId);
-      return { configVars: next, previousMicrovmId: current.microvmId };
+        .run(configJson, secretKeysJson(next, secretKeys), generation, now, envId);
+      return { configVars: next, secretKeys, previousMicrovmId: current.microvmId };
     });
   }
 

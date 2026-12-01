@@ -275,7 +275,7 @@ curl -X POST "https://api.preview.example.com/api/envs/pr-123/register" \
   }'
 ```
 
-互換エイリアスとして `imageId`、任意項目として `imageVersion`、`metadata`（`title`, `branch`, `commitSha`, `sourceUrl`, `author`）、`config`（実行時 Config Vars の初期値）も指定できます。同じ環境に何度登録しても構いません。古い MicroVM を終了し、`config` を省略した場合は既存の実行時 Config Vars を維持したまま、次のアクセスで新しいイメージを起動します。
+互換エイリアスとして `imageId`、任意項目として `imageVersion`、`metadata`（`title`, `branch`, `commitSha`, `sourceUrl`, `author`）、`config`（var の初期値）、`secrets`（secret の初期値）も指定できます。同じ環境に何度登録しても構いません。古い MicroVM を終了し、`config` を省略した場合は既存の実行時 Config Vars を維持したまま、次のアクセスで新しいイメージを起動します。
 
 ### 状態の確認
 
@@ -307,7 +307,19 @@ curl -X PATCH "https://api.preview.example.com/api/envs/pr-123/config" \
   -d '{"vars":{"FEATURE_FLAG":"true","OLD_VAR":null}}'
 ```
 
-Config Vars の値は書き込み専用です。`GET` は設定済みのキー名だけを返し（`{"envId":"pr-123","keys":["FEATURE_FLAG"]}`）、`PATCH` の応答も同じです。管理画面もキー名を一覧するだけで、値の上書きと削除はできますが、値は表示しません。値が渡るのは MicroVM だけです。
+Config Vars には 2 種類あります。**var** は読める値で、`GET` は値つきで返し、管理画面にも表示されます。**secret** は書き込み専用で、`GET` と管理画面にはキー名だけが出ます。値の置き換えと削除はできますが、読み出すことはできません。アプリにはどちらも同じく環境変数として渡ります。
+
+```bash
+# {"envId":"pr-123","vars":{"FEATURE_FLAG":"true"},"secrets":["API_TOKEN"]}
+curl "https://api.preview.example.com/api/envs/pr-123/config" -H "X-CI-Secret: $CI_WEBHOOK_SECRET"
+
+curl -X PATCH "https://api.preview.example.com/api/envs/pr-123/config" \
+  -H "Content-Type: application/json" \
+  -H "X-CI-Secret: $CI_WEBHOOK_SECRET" \
+  -d '{"secrets":{"API_TOKEN":"..."}}'
+```
+
+`secrets` で設定したキーは secret に、`vars` で設定したキーは var になります（それまでの種類は問いません）。どちらでも `null` で削除できます。同じキーを両方に指定することはできません。`PATCH` の応答は `GET` と同じ形です。`register` では `config` が var、`secrets` が secret の初期値です。どちらかを指定すると全体を置き換え、どちらも省略すると現状を維持します。管理画面では、「Sensitive」のチェックを外さないかぎり secret として保存します。2 種類に分かれる前の版で保存された Config Vars は、すべて secret として扱います。
 
 `PATCH` は `vars` をマージし（`null` で削除）、generation を更新して稼働中の MicroVM を終了します。`hatch` はすべての `RunMicrovm` 呼び出しで `{"env":{"HATCH_ENV_ID":"pr-123","HATCH_PREVIEW_URL":"https://pr-123.preview.example.com/",...}}` を `runHookPayload` として渡すため（最大 50 個、4,096 バイトまで）、イメージを作り直さずに Config Vars を実行時設定の唯一の出どころとして扱えます（`/run` フックを持たないイメージとの後方互換のため、ユーザー定義の Config Vars が空のときに限り、AWS がフック未有効の `400` を返した場合のみ payload なしでフォールバックします）。
 
@@ -348,7 +360,7 @@ curl -X DELETE "https://api.preview.example.com/api/envs/pr-123/destroy" \
 
 ### DB のセットアップ
 
-既定では、CI 上で、ビルドしたアプリのイメージで `PREVIEW_DB_SETUP_COMMAND`（既定 `bin/rails db:prepare`）を実行します。このコマンドに渡るのはワークフローが組み立てた `DATABASE_URL` で、`hatch` に設定した Config Vars は渡りません（値を読み出せないため）。初回作成と以降のマイグレーションでコマンドを分けたい場合は、`PREVIEW_DB_POSTDEPLOY_COMMAND`（DB が未作成のときに実行）および `PREVIEW_DB_RELEASE_COMMAND`（作成済みのときに CI 上で実行、既定 `bin/rails db:migrate`）を設定してください。GitHub のランナーから DB に届く必要があります。届かない場合は、VPC 内のセルフホストランナーや ECS の one-off タスクで実行してください。
+既定では、CI 上で `GET /api/envs/:envId/config` から読める Config Vars（var）を取得したうえで（secret の値は返らないので、このコマンドには渡りません）、ビルドしたアプリのイメージで `PREVIEW_DB_SETUP_COMMAND`（既定 `bin/rails db:prepare`）を実行します。初回作成と以降のマイグレーションでコマンドを分けたい場合は、`PREVIEW_DB_POSTDEPLOY_COMMAND`（DB が未作成のときに実行）および `PREVIEW_DB_RELEASE_COMMAND`（作成済みのときに CI 上で実行、既定 `bin/rails db:migrate`）を設定してください。GitHub のランナーから DB に届く必要があります。届かない場合は、VPC 内のセルフホストランナーや ECS の one-off タスクで実行してください。
 
 MicroVM から VPC 内の DB に接続するには、egress の Network Connector を作り、`PREVIEW_EGRESS_CONNECTOR`（イメージのビルド時）と `hatch` の `AWS_EGRESS_NETWORK_CONNECTORS`（実行時）に設定します。
 

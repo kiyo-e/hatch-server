@@ -1,7 +1,7 @@
 # Rebuilds and updates the preview environment on every PR open/update (example for application repositories).
 #
 #   1. Build the arm64 container image and push to ECR with a branch-based tag
-#   2. Create and seed/migrate the PR database using that image
+#   2. Create and seed/migrate the PR database using that image (with the readable Config Vars already set on hatch)
 #   3. Create or update the per-PR MicroVM image (auto-wrapped with /run hook for runtime Config Vars and shell access)
 #   4. Register the ARN with hatch (terminates old MicroVMs and boots the latest version on next request)
 #   5. Prune old MicroVM image versions
@@ -137,8 +137,8 @@ jobs:
           RELEASE_COMMAND: ${{ vars.PREVIEW_DB_RELEASE_COMMAND }}
           APP_IMAGE: ${{ steps.image.outputs.local }}
         run: |
-          # Ask hatch which Config Vars are set (404 on the first deploy of a PR is normal). hatch only
-          # returns their names: values are write-only, so the database URL is always the one built here.
+          # Pull the Config Vars already configured on hatch (404 on first PR deploy is normal).
+          # hatch returns readable vars with their values and secrets by name only.
           cfg_file="$RUNNER_TEMP/hatch-config.json"
           trap 'rm -f "$cfg_file"' EXIT
           cfg_status="$(curl -sS -o "$cfg_file" -w '%{http_code}' \
@@ -146,14 +146,19 @@ jobs:
             "${API_BASE_URL}/api/envs/${ENV_ID}/config")"
           effective_db_url="${DATABASE_URL_BASE}/${DB_NAME}"
           if [ "$cfg_status" = "200" ]; then
-            has_db_url="$(jq -r '(.keys // []) | index("DATABASE_URL") != null' "$cfg_file")"
+            # DATABASE_URL counts as set whether it is a readable var or a secret. Only a readable one
+            # can be used here; with a secret, the database is the one this workflow names.
+            has_db_url="$(jq -r '((.vars // {}) | has("DATABASE_URL")) or ((.secrets // []) | index("DATABASE_URL") != null)' "$cfg_file")"
             echo "env_exists=true" >> "$GITHUB_OUTPUT"
             echo "has_database_url=${has_db_url}" >> "$GITHUB_OUTPUT"
+            if [ "$(jq -r '(.vars // {}) | has("DATABASE_URL")' "$cfg_file")" = "true" ]; then
+              effective_db_url="$(jq -r '.vars.DATABASE_URL' "$cfg_file")"
+            fi
           elif [ "$cfg_status" = "404" ]; then
             echo "env_exists=false" >> "$GITHUB_OUTPUT"
             echo "has_database_url=false" >> "$GITHUB_OUTPUT"
           else
-            echo "::error::Failed to fetch the Config Var names from hatch (HTTP ${cfg_status})" >&2
+            echo "::error::Failed to fetch runtime Config Vars from hatch (HTTP ${cfg_status})" >&2
             cat "$cfg_file" >&2 || true
             exit 1
           fi
@@ -161,7 +166,7 @@ jobs:
           cmd="$SETUP_COMMAND"
           if [ -n "$POSTDEPLOY_COMMAND" ] || [ -n "$RELEASE_COMMAND" ]; then
             sudo apt-get install -y -qq postgresql-client >/dev/null
-            # Parse database name and maintenance URL from the DATABASE_URL.
+            # Parse database name and maintenance URL from the effective DATABASE_URL (honoring overrides).
             url_no_query="${effective_db_url%%\?*}"
             url_query=""
             if [ "$url_no_query" != "$effective_db_url" ]; then
@@ -177,13 +182,27 @@ jobs:
             fi
           fi
 
+          # Split the command before exporting Config Vars so shell variables like IFS cannot alter expansion.
           read -r -a cmd_args <<<"$cmd"
 
-          # Pass the values via `-e KEY` from a subshell so they stay out of process args. The command
-          # does not get the Config Vars set on hatch; anything else it needs has to be passed here.
+          # Pass the readable Config Vars via `-e KEY` from an isolated subshell so multiline values work and stay out of
+          # process args. Secret Config Vars are not available here: hatch never returns their values.
           (
             export HATCH_ENV_ID="$ENV_ID" HATCH_PREVIEW_URL="$PREVIEW_URL" DATABASE_URL="$effective_db_url"
             docker_env_args=(-e HATCH_ENV_ID -e HATCH_PREVIEW_URL -e DATABASE_URL)
+            if [ "$cfg_status" = "200" ]; then
+              while IFS= read -r -d '' kv; do
+                key="${kv%%=*}"
+                case "$key" in
+                  PATH|HOME|USER|SHELL|PWD|OLDPWD|IFS|SHELLOPTS|BASHOPTS|BASH_*|EUID|UID|PPID|RANDOM|SECONDS|LINENO|DOCKER_*|RUNNER_*|DATABASE_URL)
+                    continue
+                    ;;
+                esac
+                export "$kv"
+                docker_env_args+=(-e "$key")
+              done < <(jq -j '.vars | to_entries[] | select(.key | test("^[A-Za-z_][A-Za-z0-9_]*$")) | "\(.key)=\(.value)\u0000"' "$cfg_file")
+            fi
+            rm -f "$cfg_file"
             if [ -z "${SECRET_KEY_BASE:-}" ] && [ -z "${RAILS_MASTER_KEY:-}" ]; then
               docker_env_args+=(-e SECRET_KEY_BASE_DUMMY=1)
             fi
@@ -222,7 +241,7 @@ jobs:
           PR_URL: ${{ github.event.pull_request.html_url }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
-          # Seed initial Config Vars (e.g. DATABASE_URL) on the first deploy for this PR (GET /config 404).
+          # Seed DATABASE_URL as a secret Config Var on the first deploy for this PR (GET /config 404).
           # For already-registered environments that predate runtime Config Vars (200 without DATABASE_URL),
           # PATCH DATABASE_URL after registering so existing overrides are preserved.
           db_url="${DATABASE_URL_BASE}/${DB_NAME}"
@@ -244,14 +263,14 @@ jobs:
                 sourceUrl: $sourceUrl[0:512],
                 author: $author[0:128]
               }
-            } + (if $envExists != "true" then {config: {DATABASE_URL: $dbUrl}} else {} end)')"
+            } + (if $envExists != "true" then {secrets: {DATABASE_URL: $dbUrl}} else {} end)')"
           curl --fail-with-body -sS -X POST "${API_BASE_URL}/api/envs/${ENV_ID}/register" \
             -H "Content-Type: application/json" \
             -H "X-CI-Secret: ${CI_WEBHOOK_SECRET}" \
             -d "$payload"
 
           if [ "$ENV_EXISTS" = "true" ] && [ "$HAS_DATABASE_URL" != "true" ]; then
-            patch_payload="$(jq -cn --arg dbUrl "$db_url" '{vars: {DATABASE_URL: $dbUrl}}')"
+            patch_payload="$(jq -cn --arg dbUrl "$db_url" '{secrets: {DATABASE_URL: $dbUrl}}')"
             curl --fail-with-body -sS -X PATCH "${API_BASE_URL}/api/envs/${ENV_ID}/config" \
               -H "Content-Type: application/json" \
               -H "X-CI-Secret: ${CI_WEBHOOK_SECRET}" \
