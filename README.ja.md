@@ -311,9 +311,10 @@ curl -X PATCH "https://api.preview.example.com/api/envs/pr-123/config" \
 
 既定では [`build-microvm-image.sh`](examples/github-actions/scripts/build-microvm-image.sh) がアプリの `Dockerfile` を変更することなくコンテナイメージを自動でラップし、[`hatch-run-hook.mjs`](examples/github-actions/scripts/hatch-run-hook.mjs)（Node.js）と [`hatch-run-hook.rb`](examples/github-actions/scripts/hatch-run-hook.rb)（Ruby 標準ライブラリのみ。Node.js の無い Rails イメージでもそのまま動作）を組み込んでポート `9000` の `/ready`・`/run` フックを有効化します。`/run` の呼び出しごとにラッパーは次の処理を行います。
 
-1. `runHookPayload` の `env` を環境変数にマージする
+1. `runHookPayload` の `env` を環境変数にマージする（`HATCH_RELEASE_COMMAND` や `HATCH_ENV_FILE` などラッパー制御用の予約キーはイメージ側の値のみ有効で、実行時 Config Vars からは上書き不可）
 2. `/tmp/hatch-runtime-env.sh`（`0600`）を書き出し、`AWS_SHELL_INGRESS` で入った対話シェルや `hatch-exec`（`bin/rails console` など）にも同じ Config Vars を反映する
-3. アプリ起動前に `HATCH_RELEASE_COMMAND`（例: `bin/rails db:migrate`）を同じ Config Vars 付きで実行する
+3. イメージ側で `HATCH_RELEASE_COMMAND` が指定されている場合（既定では無効。`PREVIEW_BOOT_RELEASE_COMMAND` でオプトイン）は、同じ Config Vars 付きでアプリ起動前に実行する
+4. アプリが予期せず終了した場合はラッパー自身も終了し、MicroVM を `TERMINATED` にして次のリクエストで `hatch` が自動復旧できるようにする
 
 ### 環境の破棄
 
@@ -332,7 +333,7 @@ curl -X DELETE "https://api.preview.example.com/api/envs/pr-123/destroy" \
 
 | ワークフロー | タイミング | やること |
 | :--- | :--- | :--- |
-| [`preview-deploy.yml`](examples/github-actions/preview-deploy.yml) | PR の作成・更新・ラベル付与 | GitHub Deployment の作成 → アプリのイメージを ECR に push → PR 用 DB の作成・マイグレーション → MicroVM イメージの作成 / 更新 → `hatch` へイメージと PR メタデータを登録 → 古いバージョンの削除 → PR にコメントと Deployment 状態の更新 |
+| [`preview-deploy.yml`](examples/github-actions/preview-deploy.yml) | PR の作成・更新・ラベル付与 | GitHub Deployment の作成 → アプリのイメージを ECR に push → PR 用 DB の作成・マイグレーション → MicroVM イメージの作成 / 更新 → `hatch` へイメージ・PR メタデータ（初回は `DATABASE_URL` の Config Var も）を登録 → 古いバージョンの削除 → PR にコメントと Deployment 状態の更新 |
 | [`preview-cleanup.yml`](examples/github-actions/preview-cleanup.yml) | PR のクローズ・ラベル解除・手動実行 | `hatch` で破棄 → PR 用 DB の削除 → ECR のタグと S3 の成果物の削除 → GitHub Deployments を `inactive` に更新 |
 | [`preview-sweep.yml`](examples/github-actions/preview-sweep.yml) | 毎日 / 手動 | 閉じた PR の DB と MicroVM イメージの取り残しを片付ける |
 
@@ -346,7 +347,7 @@ curl -X DELETE "https://api.preview.example.com/api/envs/pr-123/destroy" \
 
 ### DB のセットアップ
 
-既定では、CI 上で `GET /api/envs/:envId/config` から既存の実行時 Config Vars を取得したうえで、ビルドしたアプリのイメージで `PREVIEW_DB_SETUP_COMMAND`（既定 `bin/rails db:prepare`）を実行します。初回作成と以降のマイグレーションでコマンドを分けたい場合は、`PREVIEW_DB_POSTDEPLOY_COMMAND`（DB が未作成のときに実行）および `PREVIEW_DB_RELEASE_COMMAND`（既定 `bin/rails db:migrate`。MicroVM の `/run` 起動時にも実行時 Config Vars 付きでサーバー起動前に実行されます。起動時実行を省く場合は `none` を指定）を設定してください。GitHub のランナーから DB に届く必要があります。届かない場合は、VPC 内のセルフホストランナーや ECS の one-off タスクで実行してください。
+既定では、CI 上で `GET /api/envs/:envId/config` から既存の実行時 Config Vars を取得したうえで、ビルドしたアプリのイメージで `PREVIEW_DB_SETUP_COMMAND`（既定 `bin/rails db:prepare`）を実行します。初回作成と以降のマイグレーションでコマンドを分けたい場合は、`PREVIEW_DB_POSTDEPLOY_COMMAND`（DB が未作成のときに実行）および `PREVIEW_DB_RELEASE_COMMAND`（作成済みのときに CI 上で実行、既定 `bin/rails db:migrate`）を設定してください。MicroVM の `/run` 起動時にもコマンドを走らせたい場合は `PREVIEW_BOOT_RELEASE_COMMAND` を指定します（既定では無効）。GitHub のランナーから DB に届く必要があります。届かない場合は、VPC 内のセルフホストランナーや ECS の one-off タスクで実行してください。
 
 MicroVM から VPC 内の DB に接続するには、egress の Network Connector を作り、`PREVIEW_EGRESS_CONNECTOR`（イメージのビルド時）と `hatch` の `AWS_EGRESS_NETWORK_CONNECTORS`（実行時）に設定します。
 
@@ -376,13 +377,14 @@ PR のクローズや必須ラベルの解除時に片付けます。ただし�
 | `PREVIEW_REQUIRED_LABEL` | vars（任意） | `preview`（ラベルによるオプトイン有効化） |
 | `PREVIEW_DB_SETUP_COMMAND` | vars（任意） | `bin/rails db:prepare` |
 | `PREVIEW_DB_POSTDEPLOY_COMMAND` | vars（任意） | `bin/rails db:prepare db:seed` |
-| `PREVIEW_DB_RELEASE_COMMAND` | vars（任意） | `bin/rails db:migrate`（`none` で起動時 `/run` での実行を省略） |
+| `PREVIEW_DB_RELEASE_COMMAND` | vars（任意） | `bin/rails db:migrate` |
+| `PREVIEW_BOOT_RELEASE_COMMAND` | vars（任意） | `bin/rails db:migrate`（MicroVM の `/run` 起動時に実行するオプトイン設定） |
 | `PREVIEW_EGRESS_CONNECTOR` | vars（任意） | egress の Network Connector の ARN |
 | `CI_WEBHOOK_SECRET` | secrets | `hatch` の `CI_WEBHOOK_SECRET` と同じ値 |
 | `PREVIEW_DATABASE_URL_BASE` | secrets | `postgres://user:pass@db.example.internal:5432`（データベース名なし） |
 
 > [!NOTE]
-> `DATABASE_URL` は MicroVM イメージの環境変数として渡すため、イメージの設定を読める IAM の権限を持つ人には見えます。プレビュー用の DB ユーザーは、プレビュー用のデータベースだけを操作できる権限にしてください。
+> `DATABASE_URL` は MicroVM イメージには焼き込まず、初回の `register` で実行時 Config Var として登録します（2 回目以降のデプロイでは管理画面や API で変更した Config Vars を維持します）。プレビュー用の DB ユーザーは、プレビュー用のデータベースだけを操作できる権限にしてください。
 
 ## リバースプロキシとフレームワークの注意点
 

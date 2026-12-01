@@ -5,10 +5,13 @@
 #
 # Provides identical behavior to `hatch-run-hook.mjs` for container images without Node.js (such as
 # standard Rails `ruby:*-slim` images):
-#   1. Merges `runHookPayload` `env` overrides onto the container's initial environment
-#   2. Atomically writes a mode-0600 POSIX shell env file (`HATCH_ENV_FILE`) for `AWS_SHELL_INGRESS` / `hatch-exec`
-#   3. Runs an optional release command (`HATCH_RELEASE_COMMAND`, e.g. `bin/rails db:migrate`) with Config Vars
+#   1. Merges `runHookPayload` `env` overrides onto the container's initial environment (ignoring reserved wrapper keys)
+#   2. Atomically writes a mode-0600 POSIX shell env file (`HATCH_ENV_FILE`, read only from image env)
+#      for `AWS_SHELL_INGRESS` / `hatch-exec`
+#   3. Runs an optional release command (`HATCH_RELEASE_COMMAND`, read only from image env) with Config Vars
 #   4. Starts (or restarts) the target command, polls its TCP port until ready, and replies `200 OK`
+#   5. Exits the wrapper if the running application crashes unexpectedly, so the MicroVM terminates
+#      and hatch can recover it on the next request
 
 $stdout.sync = true
 $stderr.sync = true
@@ -36,9 +39,38 @@ if BASE_ENV.key?("HATCH_ORIG_RUBYOPT")
   end
 end
 
+def parse_int_or(val, default)
+  return default if val.nil? || val.strip.empty?
+  Integer(val, 10)
+rescue ArgumentError
+  default
+end
+
 HOOK_HOST = (BASE_ENV["HATCH_HOOK_HOST"] && !BASE_ENV["HATCH_HOOK_HOST"].empty?) ? BASE_ENV["HATCH_HOOK_HOST"] : "0.0.0.0"
 HOOK_PORT = Integer(BASE_ENV["HATCH_HOOK_PORT"] || "9000", 10)
+ENV_FILE = (BASE_ENV["HATCH_ENV_FILE"] || "/tmp/hatch-runtime-env.sh").strip
+RELEASE_CMD = (BASE_ENV["HATCH_RELEASE_COMMAND"] || "").strip
+RUN_BUDGET_MS = parse_int_or(BASE_ENV["HATCH_RUN_TIMEOUT_MS"], 55_000)
+RELEASE_TIMEOUT_CONFIG_MS = parse_int_or(BASE_ENV["HATCH_RELEASE_TIMEOUT_MS"], 45_000)
+READY_TIMEOUT_CONFIG_MS = parse_int_or(BASE_ENV["HATCH_READY_TIMEOUT_MS"], 30_000)
+APP_HOST = (BASE_ENV["HATCH_APP_HOST"] && !BASE_ENV["HATCH_APP_HOST"].empty?) ? BASE_ENV["HATCH_APP_HOST"] : "127.0.0.1"
+APP_PORT = Integer([BASE_ENV["HATCH_APP_PORT"], BASE_ENV["APP_TARGET_PORT"], BASE_ENV["PORT"]].find { |v| v && !v.empty? } || "8080", 10)
+
 ENV_KEY_REGEX = /\A[A-Za-z_][A-Za-z0-9_]{0,255}\z/
+# Wrapper control variables must only come from the image environment, never from runtime Config Vars.
+RESERVED_ENV_KEYS = {
+  "HATCH_HOOK_HOST" => true,
+  "HATCH_HOOK_PORT" => true,
+  "HATCH_APP_HOST" => true,
+  "HATCH_APP_PORT" => true,
+  "HATCH_ENV_FILE" => true,
+  "HATCH_RELEASE_COMMAND" => true,
+  "HATCH_RELEASE_TIMEOUT_MS" => true,
+  "HATCH_READY_TIMEOUT_MS" => true,
+  "HATCH_RUN_TIMEOUT_MS" => true,
+  "HATCH_WORKDIR" => true,
+  "HATCH_ORIG_RUBYOPT" => true
+}.freeze
 RUNTIME_PREFIX = "/aws/lambda-microvms/runtime/v1"
 NOOP_HOOKS = { "/ready" => true, "/resume" => true, "/suspend" => true, "/terminate" => true, "/validate" => true }.freeze
 MAX_BODY_BYTES = 65_536
@@ -46,27 +78,54 @@ MAX_BODY_BYTES = 65_536
 class ManagedProcess
   attr_reader :pid
 
-  def initialize(pid)
+  def initialize(pid, on_unexpected_exit: nil)
     @pid = pid
     @mutex = Mutex.new
     @cond = ConditionVariable.new
     @reaped = false
     @exit_code = nil
     @term_sig = nil
+    @expected_stop = false
+    @armed = false
+    @on_unexpected_exit = on_unexpected_exit
     @watcher = Thread.new do
       _, status = Process.waitpid2(pid)
+      callback = nil
+      code = nil
+      sig = nil
       @mutex.synchronize do
         @reaped = true
         @exit_code = status.exitstatus
         @term_sig = status.termsig
+        if @armed && !@expected_stop && @on_unexpected_exit
+          callback = @on_unexpected_exit
+          code = @exit_code
+          sig = @term_sig
+        end
         @cond.broadcast
       end
+      callback&.call(code, sig)
     rescue Errno::ECHILD
       @mutex.synchronize do
         @reaped = true
         @cond.broadcast
       end
     end
+  end
+
+  def arm_unexpected_exit!
+    callback = nil
+    code = nil
+    sig = nil
+    @mutex.synchronize do
+      @armed = true
+      if @reaped && !@expected_stop && @on_unexpected_exit
+        callback = @on_unexpected_exit
+        code = @exit_code
+        sig = @term_sig
+      end
+    end
+    callback&.call(code, sig)
   end
 
   def exited?
@@ -85,6 +144,7 @@ class ManagedProcess
   end
 
   def stop(grace_sec = 5.0)
+    @mutex.synchronize { @expected_stop = true }
     return if exited?
     kill_group("TERM")
     return if wait(grace_sec)
@@ -110,6 +170,7 @@ START_MUTEX = Mutex.new
 $child_proc = nil
 $release_proc = nil
 $written_override_keys = {}
+$shutting_down = false
 
 def mkdir_p(dir)
   return if dir.nil? || dir.empty? || dir == "." || dir == "/" || File.directory?(dir)
@@ -123,8 +184,8 @@ def shell_single_quote(val)
   "'#{val.gsub("'") { "'\\''" }}'"
 end
 
-def write_runtime_env_file(env_file, overrides)
-  return if env_file.nil? || env_file.empty? || env_file == "none"
+def write_runtime_env_file(target_file, overrides)
+  return if target_file.nil? || target_file.empty? || target_file == "none"
 
   lines = ["# Generated by hatch-run-hook; do not edit."]
   $written_override_keys.each_key do |prev_key|
@@ -143,14 +204,14 @@ def write_runtime_env_file(env_file, overrides)
   end
   lines << ""
 
-  mkdir_p(File.dirname(env_file))
-  tmp_file = "#{env_file}.tmp.#{Process.pid}.#{Thread.current.object_id}"
+  mkdir_p(File.dirname(target_file))
+  tmp_file = "#{target_file}.tmp.#{Process.pid}.#{Thread.current.object_id}"
   begin
     File.open(tmp_file, File::WRONLY | File::CREAT | File::TRUNC, 0o600) do |f|
       f.chmod(0o600)
       f.write(lines.join("\n"))
     end
-    File.rename(tmp_file, env_file)
+    File.rename(tmp_file, target_file)
     $written_override_keys = next_keys
   rescue StandardError => e
     begin
@@ -162,15 +223,8 @@ def write_runtime_env_file(env_file, overrides)
   end
 end
 
-def parse_int_or(val, default)
-  return default if val.nil? || val.strip.empty?
-  Integer(val, 10)
-rescue ArgumentError
-  default
-end
-
-def run_release_command(release_cmd, env, timeout_ms)
-  pid = Process.spawn(env, "/bin/sh", "-c", release_cmd, unsetenv_others: true, pgroup: true)
+def run_release_command(cmd, env, timeout_ms)
+  pid = Process.spawn(env, "/bin/sh", "-c", cmd, unsetenv_others: true, pgroup: true)
   managed = ManagedProcess.new(pid)
   STATE_MUTEX.synchronize { $release_proc = managed }
   begin
@@ -212,31 +266,34 @@ def start_with_env(overrides)
   current&.stop
 
   env = BASE_ENV.merge(overrides)
-  env_file = (env["HATCH_ENV_FILE"] || "/tmp/hatch-runtime-env.sh").strip
-  write_runtime_env_file(env_file, overrides)
+  write_runtime_env_file(ENV_FILE, overrides)
 
-  run_budget_ms = parse_int_or(env["HATCH_RUN_TIMEOUT_MS"], 55_000)
-  run_deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + (run_budget_ms / 1000.0)
+  run_deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + (RUN_BUDGET_MS / 1000.0)
 
-  release_cmd = (env["HATCH_RELEASE_COMMAND"] || "").strip
-  if !release_cmd.empty? && release_cmd != "none"
+  if !RELEASE_CMD.empty? && RELEASE_CMD != "none"
     remaining_ms = [1000, ((run_deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)) * 1000).to_i].max
-    release_timeout_ms = [parse_int_or(env["HATCH_RELEASE_TIMEOUT_MS"], 45_000), remaining_ms].min
-    run_release_command(release_cmd, env, release_timeout_ms)
+    release_timeout_ms = [RELEASE_TIMEOUT_CONFIG_MS, remaining_ms].min
+    run_release_command(RELEASE_CMD, env, release_timeout_ms)
   end
 
-  app_host = (env["HATCH_APP_HOST"] && !env["HATCH_APP_HOST"].empty?) ? env["HATCH_APP_HOST"] : "127.0.0.1"
-  port_str = [env["HATCH_APP_PORT"], env["APP_TARGET_PORT"], env["PORT"]].find { |v| v && !v.empty? } || "8080"
-  app_port = Integer(port_str, 10)
   remaining_ms = [1000, ((run_deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)) * 1000).to_i].max
-  ready_timeout_ms = [parse_int_or(env["HATCH_READY_TIMEOUT_MS"], 30_000), remaining_ms].min
+  ready_timeout_ms = [READY_TIMEOUT_CONFIG_MS, remaining_ms].min
 
   pid = Process.spawn(env, [COMMAND, COMMAND], *ARGS, unsetenv_others: true, pgroup: true)
-  managed = ManagedProcess.new(pid)
+  managed = ManagedProcess.new(
+    pid,
+    on_unexpected_exit: lambda do |code, sig|
+      next if $shutting_down
+      sig_name = sig.nil? ? "null" : (Signal.signame(sig) || sig)
+      warn "[hatch-run-hook] child process exited unexpectedly (code=#{code.nil? ? 'null' : code}, signal=#{sig_name}); exiting wrapper"
+      exit!(code.is_a?(Integer) && code != 0 ? code : 1)
+    end
+  )
   STATE_MUTEX.synchronize { $child_proc = managed }
 
   begin
-    wait_for_ready(managed, app_host, app_port, ready_timeout_ms)
+    wait_for_ready(managed, APP_HOST, APP_PORT, ready_timeout_ms)
+    managed.arm_unexpected_exit!
   rescue StandardError => e
     managed.stop
     STATE_MUTEX.synchronize { $child_proc = nil if $child_proc == managed }
@@ -258,7 +315,11 @@ def extract_env_overrides(body)
 
   filtered = {}
   payload["env"].each do |key, value|
-    if key.is_a?(String) && value.is_a?(String) && ENV_KEY_REGEX.match?(key) && !value.include?("\0")
+    if key.is_a?(String) &&
+       value.is_a?(String) &&
+       ENV_KEY_REGEX.match?(key) &&
+       !RESERVED_ENV_KEYS.key?(key) &&
+       !value.include?("\0")
       filtered[key] = value
     end
   end
@@ -386,12 +447,11 @@ server = TCPServer.new(HOOK_HOST, HOOK_PORT)
 actual_port = server.addr[1]
 puts "[hatch-run-hook] listening on http://#{HOOK_HOST}:#{actual_port}/run"
 
-shutting_down = false
 sig_reader, sig_writer = IO.pipe
 
 %w[TERM INT].each do |sig|
   Signal.trap(sig) do
-    shutting_down = true
+    $shutting_down = true
     begin
       sig_writer.write_nonblock(".")
     rescue StandardError
@@ -418,7 +478,7 @@ loop do
   client = server.accept
   Thread.new(client) { |c| handle_client(c) }
 rescue IOError, Errno::EBADF
-  break if shutting_down
+  break if $shutting_down
   raise
 end
 

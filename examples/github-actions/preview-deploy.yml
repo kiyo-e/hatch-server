@@ -10,8 +10,8 @@
 #   vars:    AWS_REGION, PREVIEW_CI_ROLE_ARN, PREVIEW_ECR_REPOSITORY, PREVIEW_ARTIFACT_BUCKET,
 #            PREVIEW_BUILD_ROLE_ARN, HATCH_API_BASE_URL, PREVIEW_BASE_DOMAIN,
 #            PREVIEW_DB_SETUP_COMMAND (optional, default: bin/rails db:prepare),
-#            PREVIEW_DB_POSTDEPLOY_COMMAND (optional),
-#            PREVIEW_DB_RELEASE_COMMAND (optional, default on boot: bin/rails db:migrate; set "none" to skip on boot),
+#            PREVIEW_DB_POSTDEPLOY_COMMAND (optional), PREVIEW_DB_RELEASE_COMMAND (optional),
+#            PREVIEW_BOOT_RELEASE_COMMAND (optional, opt-in release command run on MicroVM /run boot),
 #            PREVIEW_EGRESS_CONNECTOR (optional), PREVIEW_REQUIRED_LABEL (optional)
 #   secrets: CI_WEBHOOK_SECRET, PREVIEW_DATABASE_URL_BASE (e.g. postgres://user:pass@db.example.internal:5432)
 #   files:   Copy examples/github-actions/scripts/* to .github/hatch/
@@ -126,6 +126,7 @@ jobs:
           echo "pinned=${REPOSITORY}@${digest}" >> "$GITHUB_OUTPUT"
 
       - name: Set up the preview database (create + schema + seed)
+        id: db
         if: steps.pr.outputs.should_deploy == 'true'
         env:
           DATABASE_URL_BASE: ${{ secrets.PREVIEW_DATABASE_URL_BASE }}
@@ -138,15 +139,11 @@ jobs:
           APP_IMAGE: ${{ steps.image.outputs.local }}
         run: |
           cmd="$SETUP_COMMAND"
-          if [ -n "$POSTDEPLOY_COMMAND" ] || ( [ -n "$RELEASE_COMMAND" ] && [ "$RELEASE_COMMAND" != "none" ] ); then
+          if [ -n "$POSTDEPLOY_COMMAND" ] || [ -n "$RELEASE_COMMAND" ]; then
             sudo apt-get install -y -qq postgresql-client >/dev/null
             exists="$(psql "${DATABASE_URL_BASE}/postgres" -Atqc "SELECT 1 FROM pg_database WHERE datname = '${DB_NAME}'")"
             if [ "$exists" = "1" ]; then
-              if [ "$RELEASE_COMMAND" = "none" ]; then
-                cmd="bin/rails db:migrate"
-              else
-                cmd="${RELEASE_COMMAND:-bin/rails db:migrate}"
-              fi
+              cmd="${RELEASE_COMMAND:-bin/rails db:migrate}"
             else
               cmd="${POSTDEPLOY_COMMAND:-$SETUP_COMMAND}"
             fi
@@ -158,7 +155,11 @@ jobs:
           cfg_status="$(curl -sS -o "$cfg_file" -w '%{http_code}' \
             -H "X-CI-Secret: ${CI_WEBHOOK_SECRET}" \
             "${API_BASE_URL}/api/envs/${ENV_ID}/config")"
-          if [ "$cfg_status" != "200" ] && [ "$cfg_status" != "404" ]; then
+          if [ "$cfg_status" = "200" ]; then
+            echo "config_exists=true" >> "$GITHUB_OUTPUT"
+          elif [ "$cfg_status" = "404" ]; then
+            echo "config_exists=false" >> "$GITHUB_OUTPUT"
+          else
             echo "::error::Failed to fetch runtime Config Vars from hatch (HTTP ${cfg_status})" >&2
             cat "$cfg_file" >&2 || true
             exit 1
@@ -200,20 +201,16 @@ jobs:
           ARTIFACT_BUCKET: ${{ vars.PREVIEW_ARTIFACT_BUCKET }}
           BUILD_ROLE_ARN: ${{ vars.PREVIEW_BUILD_ROLE_ARN }}
           EGRESS_CONNECTOR: ${{ vars.PREVIEW_EGRESS_CONNECTOR }}
-          DATABASE_URL_BASE: ${{ secrets.PREVIEW_DATABASE_URL_BASE }}
           PREVIEW_URL: https://${{ env.ENV_ID }}.${{ vars.PREVIEW_BASE_DOMAIN }}/
-          RELEASE_COMMAND: ${{ vars.PREVIEW_DB_RELEASE_COMMAND || 'bin/rails db:migrate' }}
+          BOOT_RELEASE_COMMAND: ${{ vars.PREVIEW_BOOT_RELEASE_COMMAND }}
         run: |
-          # Passed as MicroVM image env vars (visible to IAM principals who can describe the image).
-          # Runtime Config Vars set on hatch override these on /run without rebuilding the image,
-          # and HATCH_RELEASE_COMMAND runs with those overrides before starting the server.
+          # Keep secrets (such as DATABASE_URL) out of MicroVM image env vars; they are seeded
+          # as runtime Config Vars on initial registration and injected via /run without rebuilding.
           ENVIRONMENT_JSON="$(jq -cn \
-            --arg url "${DATABASE_URL_BASE}/${DB_NAME}" \
             --arg env_id "$ENV_ID" \
             --arg preview_url "$PREVIEW_URL" \
-            --arg release_cmd "$RELEASE_COMMAND" \
+            --arg release_cmd "$BOOT_RELEASE_COMMAND" \
             '{
-              DATABASE_URL: $url,
               HATCH_ENV_ID: $env_id,
               HATCH_PREVIEW_URL: $preview_url
             } + (if $release_cmd != "" and $release_cmd != "none" then {HATCH_RELEASE_COMMAND: $release_cmd} else {} end)')"
@@ -226,11 +223,16 @@ jobs:
           CI_WEBHOOK_SECRET: ${{ secrets.CI_WEBHOOK_SECRET }}
           API_BASE_URL: ${{ vars.HATCH_API_BASE_URL }}
           IMAGE_ARN: ${{ steps.microvm.outputs.image_arn }}
+          DATABASE_URL_BASE: ${{ secrets.PREVIEW_DATABASE_URL_BASE }}
+          CONFIG_EXISTS: ${{ steps.db.outputs.config_exists }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_COMMIT: ${{ github.event.pull_request.head.sha }}
           PR_URL: ${{ github.event.pull_request.html_url }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
+          # Seed initial Config Vars (e.g. DATABASE_URL) only on the first deploy for this PR
+          # (when GET /config returned 404). Subsequent deploys omit `config` so overrides edited
+          # via the Admin UI or PATCH /config are preserved.
           payload="$(jq -cn \
             --arg image "$IMAGE_ARN" \
             --arg title "$PR_TITLE" \
@@ -238,6 +240,8 @@ jobs:
             --arg commitSha "$PR_COMMIT" \
             --arg sourceUrl "$PR_URL" \
             --arg author "$PR_AUTHOR" \
+            --arg dbUrl "${DATABASE_URL_BASE}/${DB_NAME}" \
+            --arg configExists "$CONFIG_EXISTS" \
             '{
               imageIdentifier: $image,
               metadata: {
@@ -247,7 +251,7 @@ jobs:
                 sourceUrl: $sourceUrl[0:512],
                 author: $author[0:128]
               }
-            }')"
+            } + (if $configExists != "true" then {config: {DATABASE_URL: $dbUrl}} else {} end)')"
           curl --fail-with-body -sS -X POST "${API_BASE_URL}/api/envs/${ENV_ID}/register" \
             -H "Content-Type: application/json" \
             -H "X-CI-Secret: ${CI_WEBHOOK_SECRET}" \
