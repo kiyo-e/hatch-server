@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import http from "node:http";
+import v8 from "node:v8";
+import vm from "node:vm";
 import zlib from "node:zlib";
 import { createFakeAws, ENV_OPTIONS } from "./helpers/fakes.mjs";
 import { AUD, TEAM, installJwksEndpoint, makeKey, sign } from "./helpers/access-jwt.mjs";
@@ -52,7 +54,7 @@ function wsText(frame) {
   return masked ? Buffer.from(payload.map((b, i) => b ^ frame[2 + (i % 4)])).toString() : payload.toString();
 }
 
-async function createWorld({ env = {}, upstreamHandler } = {}) {
+async function createWorld({ env = {}, upstreamHandler, envOptions = {} } = {}) {
   const world = { requests: [], handler: upstreamHandler ?? ((req, res) => res.end("ok")), wsMessages: [] };
 
   const upstream = http.createServer((req, res) => {
@@ -93,6 +95,7 @@ async function createWorld({ env = {}, upstreamHandler } = {}) {
     ...ENV_OPTIONS,
     targetPort: config.aws.targetPort,
     terminationPollIntervalMs: 1,
+    ...envOptions,
   });
   const server = createServer({ config, environments, access: new AccessVerifier(config.access) });
   const port = await listen(server);
@@ -428,6 +431,36 @@ test("proxy: recovers from an expired token and from a terminated MicroVM", asyn
   assert.equal(replaced.status, 200);
   assert.match(replaced.body.toString(), /^served with jwe-mvm-2-/);
   assert.equal(w.aws.count("run"), 2);
+});
+
+test("proxy: an answer held while the app starts survives garbage collection", async (t) => {
+  // Node cancels the body of a fetch response once that response has been collected.
+  v8.setFlagsFromString("--expose-gc");
+  const gc = vm.runInNewContext("gc");
+  const w = await createWorld({
+    envOptions: { appStartPollIntervalMs: 20 },
+    upstreamHandler: (req, res) => {
+      if (w.requests.length <= 3) {
+        res.writeHead(502, { "content-type": "text/plain" });
+        return res.end("the app is not listening yet");
+      }
+      res.end("started");
+    },
+  });
+  t.after(() => w.close());
+  await w.environments.register("pr-1", "img-v1");
+
+  // The state check gives the collector time to run between an answer and its disposal.
+  const getMicroVmState = w.aws.getMicroVmState;
+  w.aws.getMicroVmState = async (id) => {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    gc();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return getMicroVmState(id);
+  };
+
+  const res = await w.fetch(PREVIEW, "/");
+  assert.deepEqual([res.status, res.body.toString()], [200, "started"]);
 });
 
 test("proxy: answers 502 without AWS details when the MicroVM cannot be started or reached", async (t) => {
