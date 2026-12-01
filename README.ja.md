@@ -309,7 +309,7 @@ curl -X PATCH "https://api.preview.example.com/api/envs/pr-123/config" \
 
 `PATCH` は `vars` をマージし（`null` で削除）、generation を更新して稼働中の MicroVM を終了します。`hatch` はすべての `RunMicrovm` 呼び出しで `{"env":{"HATCH_ENV_ID":"pr-123","HATCH_PREVIEW_URL":"https://pr-123.preview.example.com/",...}}` を `runHookPayload` として渡すため（最大 50 個、4,096 バイトまで）、イメージを作り直さずに Config Vars を実行時設定の唯一の出どころとして扱えます（`/run` フックを持たないイメージとの後方互換のため、ユーザー定義の Config Vars が空のときに限り、AWS がフック未有効の `400` を返した場合のみ payload なしでフォールバックします）。
 
-既定では [`build-microvm-image.sh`](examples/github-actions/scripts/build-microvm-image.sh) がアプリの `Dockerfile` を変更することなくコンテナイメージを自動でラップし、[`hatch-run-hook.mjs`](examples/github-actions/scripts/hatch-run-hook.mjs)（Node.js）と [`hatch-run-hook.rb`](examples/github-actions/scripts/hatch-run-hook.rb)（Ruby 標準ライブラリのみ。Node.js の無い Rails イメージでもそのまま動作）を組み込んでポート `9000` の `/ready`・`/run` フックを有効化します。`/run` の呼び出しごとにラッパーは次の処理を行います。
+既定では [`build-microvm-image.sh`](examples/github-actions/scripts/build-microvm-image.sh) がアプリの `Dockerfile` を変更することなくコンテナイメージを自動でラップし、[`examples/github-actions/scripts/hatch-run-hook/`](examples/github-actions/scripts/hatch-run-hook/) からビルドした静的リンク単一バイナリ（Go 製。ベースイメージに Node.js・Ruby・libc すら不要）を組み込んでポート `9000` の `/ready`・`/run` フックを有効化します。`/run` の呼び出しごとにラッパーは次の処理を行います。
 
 1. `runHookPayload` の `env` を環境変数にマージする（`HATCH_ENV_FILE` などラッパー制御用の予約キーはイメージ側の値のみ有効で、実行時 Config Vars からは上書き不可）
 2. `/tmp/hatch-runtime-env.sh`（`0600`）を書き出し、`AWS_SHELL_INGRESS` で入った対話シェルや `hatch-exec`（`bin/rails console` など）にも同じ Config Vars を反映する

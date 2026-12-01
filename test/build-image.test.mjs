@@ -152,11 +152,16 @@ test("build-microvm-image.sh: wraps Rails image (Entrypoint + Cmd + non-root USE
 
   assert.match(dockerfile, /^FROM 123456789012\.dkr\.ecr\.ap-northeast-1\.amazonaws\.com\/app-preview@sha256:deadbeef/m);
   assert.match(dockerfile, /^USER root$/m);
-  assert.match(dockerfile, /command -v node >\/dev\/null 2>&1 \|\| command -v ruby >\/dev\/null 2>&1/);
+  assert.match(dockerfile, /^COPY hatch-run-hook hatch-env\.sh hatch-exec \/opt\/hatch\/$/m);
+  assert.doesNotMatch(dockerfile, /hatch-run-hook\.(mjs|rb)/);
   assert.match(dockerfile, /^ENV ENV=\/etc\/profile\.d\/hatch-env\.sh HATCH_WORKDIR="\/rails"$/m);
   assert.match(dockerfile, /^USER 1000:1000$/m);
   assert.match(dockerfile, /^ENTRYPOINT \["\/opt\/hatch\/hatch-run-hook","--"\]$/m);
   assert.match(dockerfile, /^CMD \["\/rails\/bin\/docker-entrypoint","\.\/*bin\/rails","server"\]$/m);
+
+  // Verify the packaged hatch-run-hook is a real ELF binary (linux/arm64 built from Go source)
+  const binHeader = (await readFile(join(unpackDir, "hatch-run-hook"))).subarray(0, 4);
+  assert.deepEqual([...binHeader], [0x7f, 0x45, 0x4c, 0x46]);
 
   // Verify generated hatch-exec loads HATCH_ENV_FILE and runs target command (simulating `ctr task exec ... hatch-exec bin/rails console`)
   const runtimeEnv = join(dir, "runtime-env.sh");
@@ -172,9 +177,13 @@ test("build-microvm-image.sh: wraps Rails image (Entrypoint + Cmd + non-root USE
   assert.deepEqual(JSON.parse(stdout), { token: "from-config-var", cwd: unpackDir });
 });
 
-test("build-microvm-image.sh: ECR fallback preserves base ENV and 3-element Entrypoint+Cmd, and honors WRAP_RUN_HOOK=false", async (t) => {
+test("build-microvm-image.sh: ECR fallback preserves base ENV and 3-element Entrypoint+Cmd, supports HATCH_RUN_HOOK_BIN, and honors WRAP_RUN_HOOK=false", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "hatch-build-ecr-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const fakePrebuilt = join(dir, "prebuilt-hook");
+  await writeFile(fakePrebuilt, "#!/bin/sh\nexit 0\n");
+  await chmod(fakePrebuilt, 0o755);
 
   const cli = await setupFakeCli(dir, {
     dockerConfigJson: null,
@@ -197,6 +206,7 @@ test("build-microvm-image.sh: ECR fallback preserves base ENV and 3-element Entr
       CONTAINER_IMAGE: "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/org/rails-app@sha256:indexdigest",
       ARTIFACT_BUCKET: "preview-artifacts",
       BUILD_ROLE_ARN: "arn:aws:iam::123456789012:role/microvm-build",
+      HATCH_RUN_HOOK_BIN: fakePrebuilt,
       GITHUB_OUTPUT: join(dir, "out1.txt"),
     },
   });
@@ -209,6 +219,7 @@ test("build-microvm-image.sh: ECR fallback preserves base ENV and 3-element Entr
   assert.doesNotMatch(df1, /ENV=\/etc\/profile\.d\/hatch-env\.sh/, "Must not overwrite base image ENV=production");
   assert.match(df1, /^ENV HATCH_WORKDIR="\/app"$/m);
   assert.equal((df1.match(/^USER /gm) || []).length, 1); // Only initial USER root since base User was empty
+  assert.equal(await readFile(join(unpack1, "hatch-run-hook"), "utf8"), "#!/bin/sh\nexit 0\n");
 
   // WRAP_RUN_HOOK=false omits wrapper and --hooks
   await execFileAsync(BUILD_SCRIPT, [], {

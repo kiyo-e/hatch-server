@@ -2,10 +2,10 @@
 # Build or update a per-PR MicroVM image (subsequent runs add a new version under the same image name).
 #
 # By default (`WRAP_RUN_HOOK=true`), this script automatically wraps `CONTAINER_IMAGE`—without
-# modifying the application's own Dockerfile—with `/opt/hatch/hatch-run-hook` (using `node` or
-# `ruby` inside the container, so Node-less Rails images work out of the box), wires interactive
-# shells and `/usr/local/bin/hatch-exec` so `AWS_SHELL_INGRESS` sessions (`rails console`, etc.)
-# inherit runtime Config Vars, and enables the Lambda MicroVMs `/ready` + `/run` hooks on port 9000.
+# modifying the application's own Dockerfile—with the single static `hatch-run-hook` binary (no
+# Node.js, Ruby, or libc required in the base image), wires interactive shells and
+# `/usr/local/bin/hatch-exec` so `AWS_SHELL_INGRESS` sessions (`rails console`, etc.) inherit
+# runtime Config Vars, and enables the Lambda MicroVMs `/ready` + `/run` hooks on port 9000.
 #
 # Required env vars:
 #   AWS_REGION          e.g. ap-northeast-1
@@ -17,9 +17,11 @@
 # Optional:
 #   LOCAL_IMAGE         Local Docker image tag/ID to inspect Entrypoint/Cmd/User before falling back to ECR
 #   WRAP_RUN_HOOK       Wrap image entrypoint with hatch-run-hook and enable /run hook (default: true)
+#   HATCH_RUN_HOOK_BIN  Path to a prebuilt linux/arm64 hatch-run-hook binary (skips `go build`)
+#   HATCH_RUN_HOOK_ARCH Target GOARCH when building from source (default: arm64)
 #   HATCH_HOOK_PORT     Hook listener port when WRAP_RUN_HOOK=true (default: 9000)
 #   HATCH_RUN_HOOK_TIMEOUT_SECONDS  /run hook timeout in seconds, 1-60 (default: 60)
-#   ENVIRONMENT_JSON    JSON env vars for the image (e.g. {"DATABASE_URL":"..."})
+#   ENVIRONMENT_JSON    JSON env vars for the image (optional; keep secrets in hatch Config Vars)
 #   EGRESS_CONNECTOR    Egress network connector ARN for VPC database access
 #   HOOKS_JSON          Explicit JSON lifecycle hooks config override for Lambda MicroVMs
 #
@@ -35,6 +37,7 @@ OUTPUT="${GITHUB_OUTPUT:-/dev/stdout}"
 WRAP_RUN_HOOK="${WRAP_RUN_HOOK:-true}"
 HOOK_PORT="${HATCH_HOOK_PORT:-9000}"
 RUN_HOOK_TIMEOUT="${HATCH_RUN_HOOK_TIMEOUT_SECONDS:-60}"
+HOOK_ARCH="${HATCH_RUN_HOOK_ARCH:-arm64}"
 
 inspect_container_config() {
   local target="${LOCAL_IMAGE:-$CONTAINER_IMAGE}"
@@ -77,6 +80,28 @@ inspect_container_config() {
   curl -fsSL "$config_url" | jq '.config'
 }
 
+build_or_copy_hook_binary() {
+  local dest="$1"
+  if [ -n "${HATCH_RUN_HOOK_BIN:-}" ]; then
+    cp "$HATCH_RUN_HOOK_BIN" "$dest"
+    return 0
+  fi
+  if [ -f "$SCRIPT_DIR/hatch-run-hook" ] && [ -x "$SCRIPT_DIR/hatch-run-hook" ]; then
+    cp "$SCRIPT_DIR/hatch-run-hook" "$dest"
+    return 0
+  fi
+  if [ -f "$SCRIPT_DIR/hatch-run-hook/main.go" ]; then
+    if ! command -v go >/dev/null 2>&1; then
+      echo "::error::go is required to build hatch-run-hook from source (or pass HATCH_RUN_HOOK_BIN)" >&2
+      exit 1
+    fi
+    (cd "$SCRIPT_DIR/hatch-run-hook" && CGO_ENABLED=0 GOOS=linux GOARCH="$HOOK_ARCH" go build -trimpath -ldflags="-s -w" -o "$dest" .)
+    return 0
+  fi
+  echo "::error::Could not locate hatch-run-hook binary or source (${SCRIPT_DIR}/hatch-run-hook/main.go)" >&2
+  exit 1
+}
+
 # Add a metadata file (and optional runtime hook wrapper) via COPY so OCI images pushed by docker
 # buildx always have a new layer (a Dockerfile with only FROM can fail with "An unknown error occurred.").
 WORK="$(mktemp -d)"
@@ -96,21 +121,7 @@ if [ "$WRAP_RUN_HOOK" = "true" ]; then
   fi
   already_wrapped="$(jq -r 'any(.[]; tostring | contains("hatch-run-hook"))' <<<"$combined_argv")"
 
-  cp "$SCRIPT_DIR/hatch-run-hook.mjs" "$WORK/hatch-run-hook.mjs"
-  cp "$SCRIPT_DIR/hatch-run-hook.rb" "$WORK/hatch-run-hook.rb"
-
-  cat > "$WORK/hatch-run-hook" <<'EOF'
-#!/bin/sh
-set -eu
-if command -v node >/dev/null 2>&1; then
-  exec node /opt/hatch/hatch-run-hook.mjs "$@"
-elif command -v ruby >/dev/null 2>&1; then
-  HATCH_ORIG_RUBYOPT="${RUBYOPT-__UNSET__}" RUBYOPT="" exec ruby --disable-gems /opt/hatch/hatch-run-hook.rb "$@"
-else
-  echo "[hatch-run-hook] error: neither 'node' nor 'ruby' was found in PATH ($PATH)" >&2
-  exit 127
-fi
-EOF
+  build_or_copy_hook_binary "$WORK/hatch-run-hook"
 
   cat > "$WORK/hatch-env.sh" <<'EOF'
 # Sourced by interactive shells (/etc/profile.d, /etc/bash.bashrc, $ENV) and hatch-exec.
@@ -134,18 +145,16 @@ fi
 exec "$@"
 EOF
 
-  chmod 0755 "$WORK/hatch-run-hook" "$WORK/hatch-run-hook.mjs" "$WORK/hatch-run-hook.rb" "$WORK/hatch-exec"
+  chmod 0755 "$WORK/hatch-run-hook" "$WORK/hatch-exec"
   chmod 0644 "$WORK/hatch-env.sh"
 
   {
     printf 'FROM %s\n' "$CONTAINER_IMAGE"
     printf 'USER root\n'
     printf 'COPY hatch-image.txt /etc/hatch-image.txt\n'
-    printf 'COPY hatch-run-hook hatch-run-hook.mjs hatch-run-hook.rb hatch-env.sh hatch-exec /opt/hatch/\n'
-    printf 'RUN (command -v node >/dev/null 2>&1 || command -v ruby >/dev/null 2>&1 || \\\n'
-    printf '      { echo "hatch-run-hook requires node or ruby in the base image (set WRAP_RUN_HOOK=false to opt out)" >&2; exit 1; }) && \\\n'
-    printf '    mkdir -p /usr/local/bin /etc/profile.d && \\\n'
-    printf '    chmod 0755 /opt/hatch/hatch-run-hook /opt/hatch/hatch-run-hook.mjs /opt/hatch/hatch-run-hook.rb /opt/hatch/hatch-exec && \\\n'
+    printf 'COPY hatch-run-hook hatch-env.sh hatch-exec /opt/hatch/\n'
+    printf 'RUN mkdir -p /usr/local/bin /etc/profile.d && \\\n'
+    printf '    chmod 0755 /opt/hatch/hatch-run-hook /opt/hatch/hatch-exec && \\\n'
     printf '    cp /opt/hatch/hatch-exec /usr/local/bin/hatch-exec && \\\n'
     printf '    cp /opt/hatch/hatch-env.sh /etc/profile.d/hatch-env.sh && \\\n'
     printf '    chmod 0644 /etc/profile.d/hatch-env.sh && \\\n'
@@ -171,7 +180,7 @@ EOF
     fi
   } > "$WORK/Dockerfile"
 
-  (cd "$WORK" && zip -q artifact.zip Dockerfile hatch-image.txt hatch-run-hook hatch-run-hook.mjs hatch-run-hook.rb hatch-env.sh hatch-exec)
+  (cd "$WORK" && zip -q artifact.zip Dockerfile hatch-image.txt hatch-run-hook hatch-env.sh hatch-exec)
 
   if [ -z "${HOOKS_JSON:-}" ]; then
     HOOKS_JSON="$(jq -cn \
