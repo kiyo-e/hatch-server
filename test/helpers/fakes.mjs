@@ -91,6 +91,4 @@ export const ENV_OPTIONS = {
   targetPort: 8080,
   coldStartLoadingPage: true,
   zombieTtlMs: 14 * 24 * 60 * 60 * 1000,
-  // Most tests look at a MicroVM whose app already answers; the ones about a starting app set this.
-  appStartGraceMs: 0,
 };

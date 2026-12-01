@@ -294,6 +294,8 @@ export class PreviewEnvironment {
   private tokenPromise: { microvmId: string; promise: Promise<string> } | null = null;
   private lastForcedTokenRefresh: { microvmId: string; at: number } | null = null;
   private vmStateCheck: { microvmId: string; at: number; promise: Promise<MicroVmLifecycleState> } | null = null;
+  /** The MicroVM whose app has answered a request, and so is past its startup. */
+  private appAnsweredVmId: string | null = null;
 
   /** Serializes register, destroy, and cleanup retries. */
   private exclusiveChain: Promise<void> = Promise.resolve();
@@ -671,6 +673,8 @@ export class PreviewEnvironment {
       unreachable = err;
     }
 
+    this.noteAppAnswer(vm, result);
+
     if (result?.status === 403) {
       const refreshed = await this.refreshTokenAfter403(vm.microvmId, token);
       if (refreshed) {
@@ -711,9 +715,21 @@ export class PreviewEnvironment {
     return result;
   }
 
-  /** Whether the MicroVM was started so recently that its app may not be listening yet. */
+  /**
+   * Whether the app in this MicroVM may not be listening yet: it was started recently and has not
+   * answered a request so far. (What has answered is only remembered in memory; after a restart of
+   * hatch, a young MicroVM counts as starting again until its next answer.)
+   */
   private appMayBeStarting(vm: ActiveVm): boolean {
+    if (this.appAnsweredVmId === vm.microvmId) return false;
     return Date.now() - vm.createdAt < (this.options.appStartGraceMs ?? APP_START_GRACE_MS);
+  }
+
+  /** Remember that the app answered. 502, 404 and 410 may come from the proxy in front of it instead. */
+  private noteAppAnswer(vm: ActiveVm, result: UpstreamResult | undefined): void {
+    if (result && result.status !== 502 && result.status !== 404 && result.status !== 410) {
+      this.appAnsweredVmId = vm.microvmId;
+    }
   }
 
   /**
@@ -738,7 +754,10 @@ export class PreviewEnvironment {
       } catch (err) {
         unreachable = err;
       }
-      if (result && result.status !== 502) return result;
+      if (result && result.status !== 502) {
+        this.noteAppAnswer(vm, result);
+        return result;
+      }
 
       const state = await this.aws.getMicroVmState(vm.microvmId).catch(() => "UNKNOWN" as const);
       if (state === "TERMINATED" || state === "TERMINATING" || state === "NOT_FOUND") {
