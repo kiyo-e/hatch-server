@@ -313,7 +313,7 @@ curl -X PATCH "https://api.preview.example.com/api/envs/pr-123/config" \
 
 1. `runHookPayload` の `env` を環境変数にマージする（`HATCH_ENV_FILE` などラッパー制御用の予約キーはイメージ側の値のみ有効で、実行時 Config Vars からは上書き不可）
 2. `/tmp/hatch-runtime-env.sh`（`0600`）を書き出し、`AWS_SHELL_INGRESS` で入った対話シェルや `hatch-exec`（`bin/rails console` など）にも同じ Config Vars を反映する
-3. マージ済みの環境変数でアプリを起動して TCP ポートの待ち受けを確認し、アプリが予期せず終了した場合はラッパー自身も終了して MicroVM を `TERMINATED` にする（次のリクエストで `hatch` が自動復旧）
+3. マージ済みの環境変数でアプリを起動し、待ち受けの開始を待たずにフックへ応答する（`/run` フックの上限は 60 秒で、スナップショットから復元したアプリはディスクが冷えた状態から起動するため）。MicroVM の起動から 3 分間、`hatch` は MicroVM からの `502` を「起動中」として扱う。ブラウザにはコールドスタート画面を返し、それ以外の再送できるリクエストはアプリが応答するまで保持する。アプリが終了するとラッパーも終了し、MicroVM は `TERMINATED` になる。起動中に終了した場合、`hatch` はプレビューを利用不可として返し、30 秒待ってから起動し直す
 
 ### 環境の破棄
 

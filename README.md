@@ -313,7 +313,7 @@ By default, [`build-microvm-image.sh`](examples/github-actions/scripts/build-mic
 
 1. Merges `runHookPayload` `env` overrides into the environment (ignoring reserved wrapper control keys such as `HATCH_ENV_FILE`, which are only honored from the image environment)
 2. Writes `/tmp/hatch-runtime-env.sh` (`0600`) so interactive shells (`AWS_SHELL_INGRESS`) and `hatch-exec` see the exact same Config Vars (e.g. `bin/rails console`)
-3. Starts the application with the merged environment, waits for its TCP port to accept connections, and exits the wrapper if the running app crashes unexpectedly so the MicroVM terminates and `hatch` can recover it on the next request
+3. Starts the application with the merged environment and answers the hook right away, without waiting for the app to listen (the `/run` hook is limited to 60 seconds, and an app restored from a snapshot starts from a cold disk). For the first 3 minutes of a MicroVM, `hatch` treats a `502` from it as "still starting": browsers see the cold-start page and other retryable requests are held until the app answers. If the app exits, the wrapper exits too, so the MicroVM terminates; when that happens while the app is starting, `hatch` reports the preview unavailable and waits 30 seconds before booting it again
 
 ### Destroy an Environment
 
