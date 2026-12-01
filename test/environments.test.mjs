@@ -207,6 +207,70 @@ test("keeps a live MicroVM when its endpoint cannot be reached, and never replay
   assert.equal(w.aws.count("run"), 1);
 });
 
+// --- App still starting (the /run hook answers before the app listens) ---
+
+test("holds a request until the app in a fresh MicroVM answers", async () => {
+  const w = setup({ appStartGraceMs: 60_000, appStartPollIntervalMs: 1 });
+  await w.env.register("img-v1");
+  let calls = 0;
+  w.upstreamStatus = () => (++calls < 4 ? 502 : 200);
+
+  assert.equal(await w.request("/"), 200);
+  assert.equal(calls, 4);
+  assert.equal(w.discarded, 3);
+  assert.equal(w.aws.count("run"), 1);
+});
+
+test("shows the cold-start page to a browser while the app in a fresh MicroVM is starting", async () => {
+  const w = setup({ appStartGraceMs: 60_000, appStartPollIntervalMs: 1, coldStartLoadingPage: false });
+  await w.env.register("img-v1");
+  assert.equal(await w.request("/"), 200);
+
+  // Same MicroVM, now with the cold-start page switched on: a 502 is answered with that page.
+  const env = new PreviewEnvironment(ENV_ID, w.store, w.aws, {
+    ...ENV_OPTIONS,
+    appStartGraceMs: 60_000,
+    appStartPollIntervalMs: 1,
+  });
+  const outcome = await env.serve({ browserNavigation: true, retryable: true }, async () => ({
+    status: 502,
+    discard() {},
+  }));
+  assert.equal(outcome.kind, "starting");
+  assert.equal(w.aws.count("run"), 1);
+});
+
+test("passes on the 502 once the grace period for starting is over", async () => {
+  const w = setup({ appStartGraceMs: 30, appStartPollIntervalMs: 5 });
+  await w.env.register("img-v1");
+  w.upstreamStatus = () => 502;
+
+  assert.equal(await w.request("/"), 502);
+  assert.equal((await w.row()).microvmId, "mvm-1");
+  assert.equal(w.aws.count("run"), 1);
+});
+
+test("a MicroVM that stops while its app is starting counts as a failed boot", async (t) => {
+  const w = setup({ appStartGraceMs: 60_000, appStartPollIntervalMs: 1 });
+  const errors = t.mock.method(console, "error", () => {});
+  await w.env.register("img-v1");
+  w.upstreamStatus = () => 502;
+  let checks = 0;
+  w.aws.getMicroVmState = async () => (++checks < 3 ? "RUNNING" : "TERMINATED");
+
+  const outcome = await w.env.serve({ browserNavigation: false, retryable: true }, async () => ({
+    status: 502,
+    discard() {},
+  }));
+  assert.equal(outcome.kind, "unavailable");
+  assert.equal((await w.row()).microvmId, undefined);
+  assert.equal(errors.mock.callCount(), 1);
+
+  // The next request does not boot another MicroVM right away.
+  assert.equal(await w.request("/"), 502);
+  assert.equal(w.aws.count("run"), 1);
+});
+
 // --- Concurrency & Races ---
 
 test("deduplicates concurrent RunMicrovm and JWE token requests", async () => {

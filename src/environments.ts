@@ -28,6 +28,10 @@ export const TERMINATION_POLL_INTERVAL_MS = 2 * 1000;
 // RunMicrovm returns while the MicroVM is still PENDING; allow up to 75s (60s max /run hook + restore margin).
 export const BOOT_WAIT_TIMEOUT_MS = 75 * 1000;
 export const BOOT_POLL_INTERVAL_MS = 500;
+// The /run hook answers before the app listens (it starts from a cold disk after the restore), so
+// for this long after a MicroVM is started a 502 from its proxy means "still starting".
+export const APP_START_GRACE_MS = 180 * 1000;
+export const APP_START_POLL_INTERVAL_MS = 2 * 1000;
 export const MAX_RUN_HOOK_PAYLOAD_BYTES = 4096;
 export const ENV_VAR_KEY_REGEX = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
 export const MAX_CONFIG_VARS_COUNT = 50;
@@ -72,6 +76,14 @@ export class StaleBootError extends Error {
   constructor() {
     super("Preview environment was re-registered or destroyed while the MicroVM was booting.");
     this.name = "StaleBootError";
+  }
+}
+
+/** Thrown when the MicroVM runs but its app does not listen yet, and the request is not held for it. */
+export class AppStartingError extends Error {
+  constructor() {
+    super("The app in the MicroVM is still starting.");
+    this.name = "AppStartingError";
   }
 }
 
@@ -191,6 +203,9 @@ export interface EnvironmentOptions {
   terminationPollIntervalMs?: number;
   bootWaitTimeoutMs?: number;
   bootPollIntervalMs?: number;
+  /** How long after a MicroVM is started a 502 from it is taken as "the app is still starting". */
+  appStartGraceMs?: number;
+  appStartPollIntervalMs?: number;
 }
 
 interface ActiveVm {
@@ -544,6 +559,9 @@ export class PreviewEnvironment {
       if (err instanceof BootBackoffError) {
         return { kind: "unavailable", retryAfterSeconds: err.retryAfterSeconds };
       }
+      if (err instanceof AppStartingError) {
+        return { kind: "starting", retryAfterSeconds: COLD_START_RELOAD_SECONDS };
+      }
       // AWS error details stay in the log; viewers only learn that the preview is unavailable.
       console.error(`[env ${this.envId}] failed to serve request:`, err);
       return { kind: "unavailable", retryAfterSeconds: 5 };
@@ -594,6 +612,9 @@ export class PreviewEnvironment {
       const vmState = await this.checkVmState(vm.microvmId);
       if (vmState === "TERMINATED" || vmState === "TERMINATING" || vmState === "NOT_FOUND") {
         result?.discard();
+        if (this.appMayBeStarting(vm)) {
+          throw await this.appStartFailed(vm, env);
+        }
         await this.invalidateVm(vm.microvmId);
         const freshVm = await this.ensureRunningMicroVm();
         const freshToken = await this.getValidToken(freshVm.microvmId);
@@ -601,10 +622,72 @@ export class PreviewEnvironment {
       }
     }
 
+    if ((!result || result.status === 502) && this.appMayBeStarting(vm)) {
+      result?.discard();
+      // A browser gets the cold-start page, which reloads by itself; anything else is held.
+      if (request.browserNavigation && this.options.coldStartLoadingPage) {
+        throw new AppStartingError();
+      }
+      return this.forwardOnceAppAnswers(vm, token, forward, env);
+    }
+
     if (!result) {
       throw unreachable;
     }
     return result;
+  }
+
+  /** Whether the MicroVM was started so recently that its app may not be listening yet. */
+  private appMayBeStarting(vm: ActiveVm): boolean {
+    return Date.now() - vm.createdAt < (this.options.appStartGraceMs ?? APP_START_GRACE_MS);
+  }
+
+  /**
+   * Send the request again every few seconds until the app answers. When the grace period ends,
+   * the last answer (or connection error) is passed on as it is.
+   */
+  private async forwardOnceAppAnswers<T extends UpstreamResult>(
+    vm: ActiveVm,
+    token: string,
+    forward: (target: UpstreamTarget) => Promise<T>,
+    env: EnvRecord
+  ): Promise<T> {
+    const pollIntervalMs = this.options.appStartPollIntervalMs ?? APP_START_POLL_INTERVAL_MS;
+    const deadline = vm.createdAt + (this.options.appStartGraceMs ?? APP_START_GRACE_MS);
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+
+      let result: T | undefined;
+      let unreachable: unknown;
+      try {
+        result = await forward({ endpointUrl: vm.endpointUrl, token, port: this.options.targetPort });
+      } catch (err) {
+        unreachable = err;
+      }
+      if (result && result.status !== 502) return result;
+
+      const state = await this.aws.getMicroVmState(vm.microvmId).catch(() => "UNKNOWN" as const);
+      if (state === "TERMINATED" || state === "TERMINATING" || state === "NOT_FOUND") {
+        result?.discard();
+        throw await this.appStartFailed(vm, env);
+      }
+      if (Date.now() + pollIntervalMs > deadline) {
+        if (!result) throw unreachable;
+        return result;
+      }
+      result?.discard();
+    }
+  }
+
+  /**
+   * The MicroVM stopped before its app ever answered: the app crashed while starting. Booting
+   * another one right away would crash the same way, so this counts as a failed boot.
+   */
+  private async appStartFailed(vm: ActiveVm, env: EnvRecord): Promise<BootBackoffError> {
+    await this.invalidateVm(vm.microvmId);
+    console.error(`[env ${this.envId}] MicroVM ${vm.microvmId} stopped while its app was starting`);
+    this.lastBootFailure = { generation: env.generation, at: Date.now() };
+    return new BootBackoffError(Math.ceil(BOOT_FAILURE_BACKOFF_MS / 1000));
   }
 
   /**
