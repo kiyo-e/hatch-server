@@ -271,7 +271,8 @@ jobs:
 
           if [ "$ENV_EXISTS" = "true" ] && [ "$HAS_DATABASE_URL" != "true" ]; then
             patch_payload="$(jq -cn --arg dbUrl "$db_url" '{secrets: {DATABASE_URL: $dbUrl}}')"
-            curl --fail-with-body -sS -X PATCH "${API_BASE_URL}/api/envs/${ENV_ID}/config" \
+            # The response lists the readable Config Vars with their values: keep it out of the log.
+            curl --fail -sS -o /dev/null -X PATCH "${API_BASE_URL}/api/envs/${ENV_ID}/config" \
               -H "Content-Type: application/json" \
               -H "X-CI-Secret: ${CI_WEBHOOK_SECRET}" \
               -d "$patch_payload"
