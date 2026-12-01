@@ -119,7 +119,7 @@ if [ "$WRAP_RUN_HOOK" = "true" ]; then
     echo "::error::Cannot wrap ${CONTAINER_IMAGE}: base image defines neither ENTRYPOINT nor CMD." >&2
     exit 1
   fi
-  already_wrapped="$(jq -r 'any(.[]; tostring | contains("hatch-run-hook"))' <<<"$combined_argv")"
+  already_wrapped="$(jq -r '((.[0] // "") | tostring) == "/opt/hatch/hatch-run-hook"' <<<"$combined_argv")"
 
   build_or_copy_hook_binary "$WORK/hatch-run-hook"
 
@@ -167,6 +167,9 @@ EOF
     fi
     if [ -n "$orig_workdir" ]; then
       env_pairs+=("HATCH_WORKDIR=$(jq -cn --arg wd "$orig_workdir" '$wd')")
+    fi
+    if [ "$HOOK_PORT" != "9000" ]; then
+      env_pairs+=("HATCH_HOOK_PORT=${HOOK_PORT}")
     fi
     if [ "${#env_pairs[@]}" -gt 0 ]; then
       printf 'ENV %s\n' "${env_pairs[*]}"

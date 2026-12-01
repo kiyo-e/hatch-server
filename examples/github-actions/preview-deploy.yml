@@ -137,27 +137,20 @@ jobs:
           RELEASE_COMMAND: ${{ vars.PREVIEW_DB_RELEASE_COMMAND }}
           APP_IMAGE: ${{ steps.image.outputs.local }}
         run: |
-          cmd="$SETUP_COMMAND"
-          if [ -n "$POSTDEPLOY_COMMAND" ] || [ -n "$RELEASE_COMMAND" ]; then
-            sudo apt-get install -y -qq postgresql-client >/dev/null
-            exists="$(psql "${DATABASE_URL_BASE}/postgres" -Atqc "SELECT 1 FROM pg_database WHERE datname = '${DB_NAME}'")"
-            if [ "$exists" = "1" ]; then
-              cmd="${RELEASE_COMMAND:-bin/rails db:migrate}"
-            else
-              cmd="${POSTDEPLOY_COMMAND:-$SETUP_COMMAND}"
-            fi
-          fi
-
           # Pull any runtime Config Vars already configured on hatch (404 on first PR deploy is normal).
           cfg_file="$RUNNER_TEMP/hatch-config.json"
           trap 'rm -f "$cfg_file"' EXIT
           cfg_status="$(curl -sS -o "$cfg_file" -w '%{http_code}' \
             -H "X-CI-Secret: ${CI_WEBHOOK_SECRET}" \
             "${API_BASE_URL}/api/envs/${ENV_ID}/config")"
+          effective_db_url="${DATABASE_URL_BASE}/${DB_NAME}"
           if [ "$cfg_status" = "200" ]; then
             has_db_url="$(jq -r '(.vars // {}) | has("DATABASE_URL")' "$cfg_file")"
             echo "env_exists=true" >> "$GITHUB_OUTPUT"
             echo "has_database_url=${has_db_url}" >> "$GITHUB_OUTPUT"
+            if [ "$has_db_url" = "true" ]; then
+              effective_db_url="$(jq -r '.vars.DATABASE_URL' "$cfg_file")"
+            fi
           elif [ "$cfg_status" = "404" ]; then
             echo "env_exists=false" >> "$GITHUB_OUTPUT"
             echo "has_database_url=false" >> "$GITHUB_OUTPUT"
@@ -167,19 +160,42 @@ jobs:
             exit 1
           fi
 
+          cmd="$SETUP_COMMAND"
+          if [ -n "$POSTDEPLOY_COMMAND" ] || [ -n "$RELEASE_COMMAND" ]; then
+            sudo apt-get install -y -qq postgresql-client >/dev/null
+            # Parse database name and maintenance URL from the effective DATABASE_URL (honoring overrides).
+            url_no_query="${effective_db_url%%\?*}"
+            url_query=""
+            if [ "$url_no_query" != "$effective_db_url" ]; then
+              url_query="?${effective_db_url#*\?}"
+            fi
+            target_db="${url_no_query##*/}"
+            maint_db_url="${url_no_query%/*}/postgres${url_query}"
+            exists="$(psql "$maint_db_url" -v db_name="$target_db" -Atqc "SELECT 1 FROM pg_database WHERE datname = :'db_name'")"
+            if [ "$exists" = "1" ]; then
+              cmd="${RELEASE_COMMAND:-bin/rails db:migrate}"
+            else
+              cmd="${POSTDEPLOY_COMMAND:-$SETUP_COMMAND}"
+            fi
+          fi
+
+          # Split the command before exporting Config Vars so shell variables like IFS cannot alter expansion.
+          read -r -a cmd_args <<<"$cmd"
+
           # Pass Config Vars via `-e KEY` from an isolated subshell so multiline values work and secrets stay out of process args.
-          # Stored DATABASE_URL overrides (if any) take precedence over the default per-PR database URL.
           (
-            export HATCH_ENV_ID="$ENV_ID" HATCH_PREVIEW_URL="$PREVIEW_URL" DATABASE_URL="${DATABASE_URL_BASE}/${DB_NAME}"
+            export HATCH_ENV_ID="$ENV_ID" HATCH_PREVIEW_URL="$PREVIEW_URL" DATABASE_URL="$effective_db_url"
             docker_env_args=(-e HATCH_ENV_ID -e HATCH_PREVIEW_URL -e DATABASE_URL)
             if [ "$cfg_status" = "200" ]; then
               while IFS= read -r -d '' kv; do
                 key="${kv%%=*}"
                 case "$key" in
-                  PATH|HOME|USER|DOCKER_*|AWS_*|RUNNER_*) continue ;;
+                  PATH|HOME|USER|SHELL|PWD|OLDPWD|IFS|SHELLOPTS|BASHOPTS|BASH_*|EUID|UID|PPID|RANDOM|SECONDS|LINENO|DOCKER_*|AWS_*|RUNNER_*|DATABASE_URL)
+                    continue
+                    ;;
                 esac
                 export "$kv"
-                [ "$key" = "DATABASE_URL" ] || docker_env_args+=(-e "$key")
+                docker_env_args+=(-e "$key")
               done < <(jq -j '.vars | to_entries[] | select(.key | test("^[A-Za-z_][A-Za-z0-9_]*$")) | "\(.key)=\(.value)\u0000"' "$cfg_file")
             fi
             rm -f "$cfg_file"
@@ -187,11 +203,10 @@ jobs:
               docker_env_args+=(-e SECRET_KEY_BASE_DUMMY=1)
             fi
             # The runner must be able to reach the database (use a self-hosted runner or ECS task if inside a VPC).
-            # shellcheck disable=SC2086
             docker run --rm \
               "${docker_env_args[@]}" \
               -e RAILS_ENV="${RAILS_ENV:-production}" \
-              "$APP_IMAGE" $cmd
+              "$APP_IMAGE" "${cmd_args[@]}"
           )
 
       - name: Build the MicroVM image

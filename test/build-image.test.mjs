@@ -192,7 +192,7 @@ test("build-microvm-image.sh: ECR fallback preserves base ENV and 3-element Entr
       WorkingDir: "/app",
       Env: ["PATH=/usr/local/bin:/usr/bin:/bin", "ENV=production"],
       Entrypoint: ["/bin/sh", "-c", 'exec "$0" "$@"'],
-      Cmd: ["bundle", "exec", "puma", "-p", "8080"],
+      Cmd: ["bundle", "exec", "puma", "-p", "8080", "--tag", "hatch-run-hook-test"],
     },
   });
   t.after(() => cli.close());
@@ -207,17 +207,24 @@ test("build-microvm-image.sh: ECR fallback preserves base ENV and 3-element Entr
       ARTIFACT_BUCKET: "preview-artifacts",
       BUILD_ROLE_ARN: "arn:aws:iam::123456789012:role/microvm-build",
       HATCH_RUN_HOOK_BIN: fakePrebuilt,
+      HATCH_HOOK_PORT: "9100",
       GITHUB_OUTPUT: join(dir, "out1.txt"),
     },
   });
+
+  const createArgs1 = JSON.parse(await readFile(join(cli.stateDir, "create-args.json"), "utf8"));
+  assert.equal(JSON.parse(createArgs1[createArgs1.indexOf("--hooks") + 1]).port, 9100);
 
   const unpack1 = join(dir, "unpack1");
   await execFileAsync("unzip", ["-q", join(cli.stateDir, "artifact.zip"), "-d", unpack1]);
   const df1 = await readFile(join(unpack1, "Dockerfile"), "utf8");
   assert.match(df1, /^ENTRYPOINT \["\/opt\/hatch\/hatch-run-hook","--"\]$/m);
-  assert.match(df1, /^CMD \["\/bin\/sh","-c","exec \\"\$0\\" \\"\$@\\"","bundle","exec","puma","-p","8080"\]$/m);
+  assert.match(
+    df1,
+    /^CMD \["\/bin\/sh","-c","exec \\"\$0\\" \\"\$@\\"","bundle","exec","puma","-p","8080","--tag","hatch-run-hook-test"\]$/m
+  );
   assert.doesNotMatch(df1, /ENV=\/etc\/profile\.d\/hatch-env\.sh/, "Must not overwrite base image ENV=production");
-  assert.match(df1, /^ENV HATCH_WORKDIR="\/app"$/m);
+  assert.match(df1, /^ENV HATCH_WORKDIR="\/app" HATCH_HOOK_PORT=9100$/m);
   assert.equal((df1.match(/^USER /gm) || []).length, 1); // Only initial USER root since base User was empty
   assert.equal(await readFile(join(unpack1, "hatch-run-hook"), "utf8"), "#!/bin/sh\nexit 0\n");
 
