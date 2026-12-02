@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import http from "node:http";
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -121,4 +123,14 @@ test("register.sh: reports the error hatch answers with and fails", async (t) =>
     assert.match(err.stderr, /hatch register failed \(HTTP 400\): metadata\.title is bad/);
     return true;
   });
+});
+
+test("register.sh: writes env_existed to GITHUB_OUTPUT when it is set, and not to stdout", async (t) => {
+  const hatch = await fakeHatch(t);
+  const dir = await mkdtemp(join(tmpdir(), "hatch-register-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const output = join(dir, "github-output");
+  const { stdout } = await run(hatch.url, { GITHUB_OUTPUT: output });
+  assert.equal(await readFile(output, "utf8"), "env_existed=false\n");
+  assert.doesNotMatch(stdout, /env_existed/);
 });

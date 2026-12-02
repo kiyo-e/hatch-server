@@ -34,7 +34,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"
 IMAGE_ARN="arn:aws:lambda:${AWS_REGION}:${ACCOUNT}:microvm-image:${IMAGE_NAME}"
 BASE_IMAGE_ARN="arn:aws:lambda:${AWS_REGION}:aws:microvm-image:al2023-1"
-OUTPUT="${GITHUB_OUTPUT:-/dev/stdout}"
+# Not ">> /dev/stdout": reopening stdout fails on Linux when it is a socket, as under a process that captures it.
+emit_output() {
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "$1" >> "$GITHUB_OUTPUT"; else echo "$1"; fi
+}
 WRAP_RUN_HOOK="${WRAP_RUN_HOOK:-true}"
 HOOK_PORT="${HATCH_HOOK_PORT:-9000}"
 RUN_HOOK_TIMEOUT="${HATCH_RUN_HOOK_TIMEOUT_SECONDS:-60}"
@@ -223,7 +226,7 @@ else
   aws lambda-microvms create-microvm-image --name "$IMAGE_NAME" "${args[@]}" >/dev/null
   echo "creating ${IMAGE_NAME}"
 fi
-echo "image_arn=${IMAGE_ARN}" >> "$OUTPUT"
+emit_output "image_arn=${IMAGE_ARN}"
 
 # Wait up to 30 minutes for the image build to finish.
 for _ in $(seq 1 120); do
@@ -241,4 +244,4 @@ if [ "$state" != "SUCCESSFUL" ]; then
   exit 1
 fi
 echo "built ${IMAGE_NAME} ${version} (${status})"
-echo "image_version=${version}" >> "$OUTPUT"
+emit_output "image_version=${version}"

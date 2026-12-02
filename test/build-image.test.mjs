@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -174,7 +174,8 @@ test("build-microvm-image.sh: wraps Rails image (Entrypoint + Cmd + non-root USE
       env: { ...process.env, HATCH_ENV_FILE: runtimeEnv, HATCH_WORKDIR: unpackDir },
     }
   );
-  assert.deepEqual(JSON.parse(stdout), { token: "from-config-var", cwd: unpackDir });
+  // The temporary directory can sit behind a symlink (/var -> /private/var on macOS), and cwd reports the real path.
+  assert.deepEqual(JSON.parse(stdout), { token: "from-config-var", cwd: await realpath(unpackDir) });
 });
 
 test("build-microvm-image.sh: ECR fallback preserves base ENV and 3-element Entrypoint+Cmd, supports HATCH_RUN_HOOK_BIN, and honors WRAP_RUN_HOOK=false", async (t) => {

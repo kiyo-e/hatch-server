@@ -16,7 +16,6 @@
 set -euo pipefail
 
 : "${API_BASE_URL:?}" "${CI_WEBHOOK_SECRET:?}" "${ENV_ID:?}" "${IMAGE_ARN:?}"
-OUTPUT="${GITHUB_OUTPUT:-/dev/stdout}"
 
 # An empty input means "nothing"; anything else must be a JSON object of strings.
 object_input() {
@@ -96,4 +95,9 @@ if [ "$patch" != '{}' ]; then
   [ "$status" = "200" ] || fail "config update" "$status"
   echo "updated Config Vars: $(jq -r '[(.vars // {} | keys[]), (.secrets // {} | keys[])] | join(", ")' <<<"$patch")"
 fi
-echo "env_existed=${env_existed}" >> "$OUTPUT"
+# Not ">> /dev/stdout": reopening stdout fails on Linux when it is a socket, as under a process that captures it.
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  echo "env_existed=${env_existed}" >> "$GITHUB_OUTPUT"
+else
+  echo "env_existed=${env_existed}"
+fi
