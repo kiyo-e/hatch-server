@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
-const HOOK_SRC_DIR = resolve("examples/github-actions/scripts/hatch-run-hook");
+const HOOK_SRC_DIR = resolve("actions/deploy/hatch-run-hook");
 
 function hasCommand(cmd) {
   try {

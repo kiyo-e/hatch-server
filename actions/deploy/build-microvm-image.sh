@@ -24,6 +24,7 @@
 #   ENVIRONMENT_JSON    JSON env vars for the image (optional; keep secrets in hatch Config Vars)
 #   EGRESS_CONNECTOR    Egress network connector ARN for VPC database access
 #   HOOKS_JSON          Explicit JSON lifecycle hooks config override for Lambda MicroVMs
+#   MINIMUM_MEMORY_MIB  Minimum memory for the MicroVM in MiB (e.g. 2048)
 #
 # Outputs: writes image_arn and image_version to GITHUB_OUTPUT (or stdout outside GitHub Actions).
 set -euo pipefail
@@ -33,7 +34,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"
 IMAGE_ARN="arn:aws:lambda:${AWS_REGION}:${ACCOUNT}:microvm-image:${IMAGE_NAME}"
 BASE_IMAGE_ARN="arn:aws:lambda:${AWS_REGION}:aws:microvm-image:al2023-1"
-OUTPUT="${GITHUB_OUTPUT:-/dev/stdout}"
+# Not ">> /dev/stdout": reopening stdout fails on Linux when it is a socket, as under a process that captures it.
+emit_output() {
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "$1" >> "$GITHUB_OUTPUT"; else echo "$1"; fi
+}
 WRAP_RUN_HOOK="${WRAP_RUN_HOOK:-true}"
 HOOK_PORT="${HATCH_HOOK_PORT:-9000}"
 RUN_HOOK_TIMEOUT="${HATCH_RUN_HOOK_TIMEOUT_SECONDS:-60}"
@@ -212,6 +216,7 @@ args=(
 [ -n "${ENVIRONMENT_JSON:-}" ] && args+=(--environment-variables "$ENVIRONMENT_JSON")
 [ -n "${EGRESS_CONNECTOR:-}" ] && args+=(--egress-network-connectors "$EGRESS_CONNECTOR")
 [ -n "${HOOKS_JSON:-}" ] && args+=(--hooks "$HOOKS_JSON")
+[ -n "${MINIMUM_MEMORY_MIB:-}" ] && args+=(--resources "minimumMemoryInMiB=${MINIMUM_MEMORY_MIB}")
 
 if aws lambda-microvms get-microvm-image --image-identifier "$IMAGE_ARN" >/dev/null 2>&1; then
   # update-microvm-image replaces all fields (PUT semantics) and builds a new version.
@@ -221,7 +226,7 @@ else
   aws lambda-microvms create-microvm-image --name "$IMAGE_NAME" "${args[@]}" >/dev/null
   echo "creating ${IMAGE_NAME}"
 fi
-echo "image_arn=${IMAGE_ARN}" >> "$OUTPUT"
+emit_output "image_arn=${IMAGE_ARN}"
 
 # Wait up to 30 minutes for the image build to finish.
 for _ in $(seq 1 120); do
@@ -239,4 +244,4 @@ if [ "$state" != "SUCCESSFUL" ]; then
   exit 1
 fi
 echo "built ${IMAGE_NAME} ${version} (${status})"
-echo "image_version=${version}" >> "$OUTPUT"
+emit_output "image_version=${version}"
