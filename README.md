@@ -202,7 +202,7 @@ A debugging aid for running commands inside a running preview (`bin/rails consol
 1. Set `AWS_SHELL_INGRESS=true` for `hatch` and restart it.
 2. Restart the MicroVM (`POST /api/envs/<envId>/restart` or the Admin UI **Restart MicroVM** button). Shell access can only be attached when a MicroVM starts, so MicroVMs that were already running stay closed.
 3. Look up `microvmId` in `GET /api/envs/<envId>/status`, select that MicroVM in the Lambda console and choose **Connect**. From the CLI, issue a token with `aws lambda-microvms create-microvm-shell-auth-token --microvm-identifier <microvmId> --expiration-in-minutes 30`.
-4. Inside the shell, enter the application container (images built with [`build-microvm-image.sh`](examples/github-actions/scripts/build-microvm-image.sh) automatically load runtime Config Vars into interactive shells and provide `hatch-exec`):
+4. Inside the shell, enter the application container (images built with [`build-microvm-image.sh`](actions/deploy/build-microvm-image.sh) automatically load runtime Config Vars into interactive shells and provide `hatch-exec`):
 
    ```bash
    ctr task ls
@@ -323,7 +323,7 @@ Setting a key through `secrets` makes it a secret and setting it through `vars` 
 
 `PATCH` merges `vars` (`null` removes a key), bumps the environment generation, and terminates any running MicroVM. On every `RunMicrovm` call, `hatch` sends `runHookPayload` containing `{"env":{"HATCH_ENV_ID":"pr-123","HATCH_PREVIEW_URL":"https://pr-123.preview.example.com/",...}}` (max 50 keys, 4,096 bytes serialized), so Config Vars act as the single source of truth for runtime configuration without rebuilding the MicroVM image. (For backward compatibility with images built without a `/run` hook, `hatch` falls back to booting without `runHookPayload` only when no user Config Vars are set.)
 
-By default, [`build-microvm-image.sh`](examples/github-actions/scripts/build-microvm-image.sh) automatically wraps your container image—without modifying your `Dockerfile`—with the single statically linked Go binary built from [`examples/github-actions/scripts/hatch-run-hook/`](examples/github-actions/scripts/hatch-run-hook/) (no Node.js, Ruby, or libc required in the base image), and enables the `/ready` + `/run` hooks on port `9000`. On every `/run`, the wrapper:
+By default, [`build-microvm-image.sh`](actions/deploy/build-microvm-image.sh) automatically wraps your container image—without modifying your `Dockerfile`—with the single statically linked Go binary built from [`actions/deploy/hatch-run-hook/`](actions/deploy/hatch-run-hook/) (no Node.js, Ruby, or libc required in the base image), and enables the `/ready` + `/run` hooks on port `9000`. On every `/run`, the wrapper:
 
 1. Merges `runHookPayload` `env` overrides into the environment (ignoring reserved wrapper control keys such as `HATCH_ENV_FILE`, which are only honored from the image environment)
 2. Writes `/tmp/hatch-runtime-env.sh` (`0600`) so interactive shells (`AWS_SHELL_INGRESS`) and `hatch-exec` see the exact same Config Vars (e.g. `bin/rails console`)
@@ -350,12 +350,53 @@ Example workflows for your application repository are provided in [`examples/git
 | [`preview-cleanup.yml`](examples/github-actions/preview-cleanup.yml) | PR close / unlabel / manual | Destroy environment via `hatch` → drop PR DB → delete ECR tag & S3 build artifacts → mark GitHub Deployments `inactive` |
 | [`preview-sweep.yml`](examples/github-actions/preview-sweep.yml) | Daily / manual | Clean up leftover DBs and MicroVM images for closed PRs |
 
+### Deploy Action
+
+[`actions/deploy`](actions/deploy/action.yml) is the part of a deploy that is the same for every application: it builds the MicroVM image from your container image, registers it with `hatch`, writes Config Vars and prunes old image versions. Building the container image and preparing the database stay in your workflow, because they differ per application.
+
+```yaml
+- uses: kiyo-e/hatch-server/actions/deploy@<commit SHA>
+  with:
+    env-id: pr-${{ github.event.pull_request.number }}
+    container-image: ${{ steps.image.outputs.pinned }} # <registry>/<repository>@sha256:...
+    artifact-bucket: ${{ vars.PREVIEW_ARTIFACT_BUCKET }}
+    build-role-arn: ${{ vars.PREVIEW_BUILD_ROLE_ARN }}
+    api-base-url: ${{ vars.HATCH_API_BASE_URL }}
+    ci-secret: ${{ secrets.CI_WEBHOOK_SECRET }}
+    seed-secrets: ${{ env.PREVIEW_SEED_SECRETS }} # JSON object, e.g. {"DATABASE_URL":"..."}
+```
+
+Run it after AWS credentials are configured (for example with `aws-actions/configure-aws-credentials`). The action receives the CI secret and your Config Vars, so pin a commit SHA rather than a branch.
+
+| Input | Required | Description |
+| :--- | :--- | :--- |
+| `env-id` | yes | Environment ID on `hatch`; the subdomain of the preview URL (e.g. `pr-123`) |
+| `container-image` | yes | Application image in the same account's ECR, pinned by digest |
+| `artifact-bucket` | yes | S3 bucket for the build artifact |
+| `build-role-arn` | yes | IAM role the MicroVM image builder assumes |
+| `api-base-url` | yes | Base URL of the `hatch` Management API |
+| `ci-secret` | yes | `CI_WEBHOOK_SECRET` of the `hatch` server |
+| `image-name` | | MicroVM image name (default `preview-<env-id>`) |
+| `local-image` | | The same image in the local Docker daemon, if loaded |
+| `aws-region` | | Defaults to the `AWS_REGION` environment variable |
+| `egress-connector` | | Egress network connector ARN, for resources inside a VPC |
+| `minimum-memory-mib` | | Minimum memory of the MicroVM in MiB |
+| `environment` | | JSON object of environment variables baked into the image (readable by anyone who can read the image configuration; not for secrets) |
+| `vars` / `secrets` | | JSON objects of readable / secret Config Vars, written on every deploy |
+| `seed-vars` / `seed-secrets` | | JSON objects of readable / secret Config Vars, written only for keys the environment does not have yet, so a value changed in the Admin UI survives the next deploy |
+| `metadata` | | JSON object shown in the Admin UI (`title`, `branch`, `commitSha`, `sourceUrl`, `author`) |
+| `wrap-run-hook` | | `false` boots the image as it is, without the `/run` hook wrapper (default `true`) |
+| `run-hook-timeout-seconds` | | Timeout of the `/run` hook (default `60`) |
+| `keep-versions` | | Successful image versions to keep; `0` skips pruning (default `2`) |
+
+Outputs: `image-arn`, `image-version`, and `env-existed` (`true` when `hatch` already had the environment).
+
 ### Image Strategy
 
 - **Container images (ECR)**: Pushed with tag `pr-<number>-<branch>` (invalid characters replaced with `-`), overwriting the same tag on subsequent pushes. Untagged images are expired by the ECR lifecycle policy ([`examples/aws/ecr-lifecycle-policy.json`](examples/aws/ecr-lifecycle-policy.json)). Use a dedicated ECR repository for previews.
 - **MicroVM images**: One image per PR (`preview-pr-<number>`), adding a new version via `update-microvm-image` on each push. This keeps image count proportional to open PRs (limit: 100/region) while keeping only the latest 2 versions (limit: 50/image; the previous version is retained briefly in case a terminating MicroVM still references it). Set `PREVIEW_REQUIRED_LABEL` (e.g. `preview`) to build previews opt-in by PR label and stay well below the 100-image regional quota; removing that label triggers `preview-cleanup.yml` automatically, and `preview-cleanup.yml` also supports `workflow_dispatch` with a `pr_number` input.
 - Re-registering the same ARN in `hatch` terminates the old MicroVM so the next request boots the newest version.
-- MicroVMs run on `arm64`, so container images are built for `arm64`. [`build-microvm-image.sh`](examples/github-actions/scripts/build-microvm-image.sh) pins the app image by digest (`FROM`), adds metadata and the `/run` hook wrapper (`WRAP_RUN_HOOK=true` by default, preserving the base image's `ENTRYPOINT`, `CMD`, `WORKDIR`, and `USER`), and enables the `/ready` + `/run` hooks.
+- MicroVMs run on `arm64`, so container images are built for `arm64`. [`build-microvm-image.sh`](actions/deploy/build-microvm-image.sh) pins the app image by digest (`FROM`), adds metadata and the `/run` hook wrapper (`WRAP_RUN_HOOK=true` by default, preserving the base image's `ENTRYPOINT`, `CMD`, `WORKDIR`, and `USER`), and enables the `/ready` + `/run` hooks.
 
 ### Database Setup & Cleanup
 
@@ -365,7 +406,7 @@ Example workflows for your application repository are provided in [`examples/git
 
 ### Setup
 
-1. Copy the 3 workflows into `.github/workflows/` and `examples/github-actions/scripts/*` into `.github/hatch/` in your application repository.
+1. Copy the 3 workflows into `.github/workflows/` in your application repository. `preview-deploy.yml` calls the [deploy action](#deploy-action) from this repository, so there are no scripts to copy; pin it to a commit SHA.
 2. Provision the required AWS resources using the example policies in [`examples/aws/`](examples/aws/):
    - Dedicated ECR repository (`ecr-lifecycle-policy.json`)
    - S3 bucket for build artifacts (`s3-lifecycle-configuration.json`, expires artifacts after 7 days)

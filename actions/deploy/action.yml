@@ -1,0 +1,167 @@
+name: hatch deploy
+description: >-
+  Build a Lambda MicroVM image from a container image, register it with a hatch server,
+  and prune old image versions.
+author: kiyo-e
+branding:
+  icon: upload-cloud
+  color: orange
+
+# What the caller does first:
+#   - configure AWS credentials (for example aws-actions/configure-aws-credentials) for a role that
+#     may build MicroVM images and write to the artifact bucket (see examples/aws/ci-role-policy.json)
+#   - build the application's container image for linux/arm64 and push it to ECR in the same account
+#   - prepare whatever the application needs before it boots (for example its database)
+# The runner needs aws, jq, curl and zip, which GitHub-hosted Ubuntu runners have.
+
+inputs:
+  env-id:
+    description: Environment ID on hatch; it becomes the subdomain of the preview URL (for example pr-123).
+    required: true
+  image-name:
+    description: Name of the MicroVM image. One image per environment; each deploy adds a version. Defaults to preview-<env-id>.
+    required: false
+    default: ""
+  container-image:
+    description: Application container image in the same account's ECR, pinned by digest (<registry>/<repository>@sha256:...).
+    required: true
+  local-image:
+    description: Tag or ID of the same image in the local Docker daemon, if it is there. Saves reading the image config from ECR.
+    required: false
+    default: ""
+  artifact-bucket:
+    description: S3 bucket the build artifact (a zipped Dockerfile) is uploaded to.
+    required: true
+  build-role-arn:
+    description: IAM role the Lambda MicroVMs image builder assumes (S3 read, ECR pull, CloudWatch Logs).
+    required: true
+  aws-region:
+    description: AWS region. Defaults to the AWS_REGION environment variable, which aws-actions/configure-aws-credentials sets.
+    required: false
+    default: ""
+  egress-connector:
+    description: ARN of an egress network connector, for reaching resources inside a VPC.
+    required: false
+    default: ""
+  minimum-memory-mib:
+    description: Minimum memory of the MicroVM in MiB (for example 2048).
+    required: false
+    default: ""
+  environment:
+    description: >-
+      JSON object of environment variables baked into the MicroVM image. Anyone who may read the image
+      configuration can read them, so keep secrets in `secrets` or `seed-secrets` instead.
+    required: false
+    default: ""
+  wrap-run-hook:
+    description: >-
+      Wrap the image's entrypoint with hatch-run-hook, so hatch can pass Config Vars on every boot
+      and shells inherit them. Set to false to boot the image as it is.
+    required: false
+    default: "true"
+  run-hook-timeout-seconds:
+    description: Timeout of the /run hook in seconds (1-60).
+    required: false
+    default: "60"
+  api-base-url:
+    description: Base URL of the hatch Management API (for example https://api.preview.example.com).
+    required: true
+  ci-secret:
+    description: The CI_WEBHOOK_SECRET of the hatch server.
+    required: true
+  vars:
+    description: JSON object of readable Config Vars, written on every deploy.
+    required: false
+    default: ""
+  secrets:
+    description: JSON object of secret (write-only) Config Vars, written on every deploy.
+    required: false
+    default: ""
+  seed-vars:
+    description: >-
+      JSON object of readable Config Vars, written only for keys the environment does not have yet.
+      A value changed in the Admin UI survives the next deploy.
+    required: false
+    default: ""
+  seed-secrets:
+    description: >-
+      JSON object of secret (write-only) Config Vars, written only for keys the environment does not have yet.
+      A value changed in the Admin UI survives the next deploy.
+    required: false
+    default: ""
+  metadata:
+    description: JSON object shown in the Admin UI. Keys are title, branch, commitSha, sourceUrl and author.
+    required: false
+    default: ""
+  keep-versions:
+    description: How many successful MicroVM image versions to keep. Set to 0 to skip pruning.
+    required: false
+    default: "2"
+
+outputs:
+  image-arn:
+    description: ARN of the MicroVM image.
+    value: ${{ steps.microvm.outputs.image_arn }}
+  image-version:
+    description: Version of the MicroVM image this deploy built.
+    value: ${{ steps.microvm.outputs.image_version }}
+  env-existed:
+    description: Whether hatch already had the environment before this deploy (true / false).
+    value: ${{ steps.register.outputs.env_existed }}
+
+runs:
+  using: composite
+  steps:
+    # hatch-run-hook is built from source next to this file; its go.mod names the Go version.
+    - if: inputs.wrap-run-hook == 'true'
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: ${{ github.action_path }}/hatch-run-hook/go.mod
+        cache: false
+
+    # Inputs reach the scripts as environment variables only, never as text pasted into a script.
+    - name: Build the MicroVM image
+      id: microvm
+      shell: bash
+      env:
+        INPUT_AWS_REGION: ${{ inputs.aws-region }}
+        IMAGE_NAME: ${{ inputs.image-name || format('preview-{0}', inputs.env-id) }}
+        CONTAINER_IMAGE: ${{ inputs.container-image }}
+        LOCAL_IMAGE: ${{ inputs.local-image }}
+        ARTIFACT_BUCKET: ${{ inputs.artifact-bucket }}
+        BUILD_ROLE_ARN: ${{ inputs.build-role-arn }}
+        EGRESS_CONNECTOR: ${{ inputs.egress-connector }}
+        MINIMUM_MEMORY_MIB: ${{ inputs.minimum-memory-mib }}
+        ENVIRONMENT_JSON: ${{ inputs.environment }}
+        WRAP_RUN_HOOK: ${{ inputs.wrap-run-hook }}
+        HATCH_RUN_HOOK_TIMEOUT_SECONDS: ${{ inputs.run-hook-timeout-seconds }}
+      run: |
+        if [ -n "$INPUT_AWS_REGION" ]; then export AWS_REGION="$INPUT_AWS_REGION"; fi
+        "$GITHUB_ACTION_PATH/build-microvm-image.sh"
+
+    - name: Register with hatch
+      id: register
+      shell: bash
+      env:
+        API_BASE_URL: ${{ inputs.api-base-url }}
+        CI_WEBHOOK_SECRET: ${{ inputs.ci-secret }}
+        ENV_ID: ${{ inputs.env-id }}
+        IMAGE_ARN: ${{ steps.microvm.outputs.image_arn }}
+        VARS_JSON: ${{ inputs.vars }}
+        SECRETS_JSON: ${{ inputs.secrets }}
+        SEED_VARS_JSON: ${{ inputs.seed-vars }}
+        SEED_SECRETS_JSON: ${{ inputs.seed-secrets }}
+        METADATA_JSON: ${{ inputs.metadata }}
+      run: '"$GITHUB_ACTION_PATH/register.sh"'
+
+    # Also after a failed build or registration: each attempt adds a version, and an image holds 50 at most.
+    - name: Prune old MicroVM image versions
+      if: ${{ !cancelled() && inputs.keep-versions != '0' && steps.microvm.outputs.image_arn != '' }}
+      shell: bash
+      env:
+        INPUT_AWS_REGION: ${{ inputs.aws-region }}
+        IMAGE_ARN: ${{ steps.microvm.outputs.image_arn }}
+        KEEP: ${{ inputs.keep-versions }}
+      run: |
+        if [ -n "$INPUT_AWS_REGION" ]; then export AWS_REGION="$INPUT_AWS_REGION"; fi
+        "$GITHUB_ACTION_PATH/prune-microvm-image-versions.sh"

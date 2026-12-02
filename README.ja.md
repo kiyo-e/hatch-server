@@ -202,7 +202,7 @@ AWS の認証情報は、AWS 標準の認証チェーン（インスタンスロ
 1. `hatch` に `AWS_SHELL_INGRESS=true` を設定して、起動し直します。
 2. 対象の MicroVM を起動し直します（`POST /api/envs/<envId>/restart` または管理画面の「Restart MicroVM」ボタン）。シェル接続は MicroVM の起動時にしか付けられないため、設定の前から動いている MicroVM には入れません。
 3. `GET /api/envs/<envId>/status` の `microvmId` を調べ、Lambda のコンソールでその MicroVM を選んで「Connect」を押します。CLI から入る場合は、`aws lambda-microvms create-microvm-shell-auth-token --microvm-identifier <microvmId> --expiration-in-minutes 30` でトークンを発行します。
-4. シェルの中で、アプリのコンテナに入ります（[`build-microvm-image.sh`](examples/github-actions/scripts/build-microvm-image.sh) でビルドしたイメージでは、対話シェルへの実行時 Config Vars の自動読み込みと `hatch-exec` が組み込まれます）。
+4. シェルの中で、アプリのコンテナに入ります（[`build-microvm-image.sh`](actions/deploy/build-microvm-image.sh) でビルドしたイメージでは、対話シェルへの実行時 Config Vars の自動読み込みと `hatch-exec` が組み込まれます）。
 
    ```bash
    ctr task ls
@@ -323,7 +323,7 @@ curl -X PATCH "https://api.preview.example.com/api/envs/pr-123/config" \
 
 `PATCH` は `vars` をマージし（`null` で削除）、generation を更新して稼働中の MicroVM を終了します。`hatch` はすべての `RunMicrovm` 呼び出しで `{"env":{"HATCH_ENV_ID":"pr-123","HATCH_PREVIEW_URL":"https://pr-123.preview.example.com/",...}}` を `runHookPayload` として渡すため（最大 50 個、4,096 バイトまで）、イメージを作り直さずに Config Vars を実行時設定の唯一の出どころとして扱えます（`/run` フックを持たないイメージとの後方互換のため、ユーザー定義の Config Vars が空のときに限り、AWS がフック未有効の `400` を返した場合のみ payload なしでフォールバックします）。
 
-既定では [`build-microvm-image.sh`](examples/github-actions/scripts/build-microvm-image.sh) がアプリの `Dockerfile` を変更することなくコンテナイメージを自動でラップし、[`examples/github-actions/scripts/hatch-run-hook/`](examples/github-actions/scripts/hatch-run-hook/) からビルドした静的リンク単一バイナリ（Go 製。ベースイメージに Node.js・Ruby・libc すら不要）を組み込んでポート `9000` の `/ready`・`/run` フックを有効化します。`/run` の呼び出しごとにラッパーは次の処理を行います。
+既定では [`build-microvm-image.sh`](actions/deploy/build-microvm-image.sh) がアプリの `Dockerfile` を変更することなくコンテナイメージを自動でラップし、[`actions/deploy/hatch-run-hook/`](actions/deploy/hatch-run-hook/) からビルドした静的リンク単一バイナリ（Go 製。ベースイメージに Node.js・Ruby・libc すら不要）を組み込んでポート `9000` の `/ready`・`/run` フックを有効化します。`/run` の呼び出しごとにラッパーは次の処理を行います。
 
 1. `runHookPayload` の `env` を環境変数にマージする（`HATCH_ENV_FILE` などラッパー制御用の予約キーはイメージ側の値のみ有効で、実行時 Config Vars からは上書き不可）
 2. `/tmp/hatch-runtime-env.sh`（`0600`）を書き出し、`AWS_SHELL_INGRESS` で入った対話シェルや `hatch-exec`（`bin/rails console` など）にも同じ Config Vars を反映する
@@ -350,13 +350,54 @@ curl -X DELETE "https://api.preview.example.com/api/envs/pr-123/destroy" \
 | [`preview-cleanup.yml`](examples/github-actions/preview-cleanup.yml) | PR のクローズ・ラベル解除・手動実行 | `hatch` で破棄 → PR 用 DB の削除 → ECR のタグと S3 の成果物の削除 → GitHub Deployments を `inactive` に更新 |
 | [`preview-sweep.yml`](examples/github-actions/preview-sweep.yml) | 毎日 / 手動 | 閉じた PR の DB と MicroVM イメージの取り残しを片付ける |
 
+### deploy アクション
+
+[`actions/deploy`](actions/deploy/action.yml) は、デプロイのうちどのアプリでも同じ部分をまとめたものです。コンテナイメージから MicroVM イメージをビルドし、`hatch` に登録し、Config Vars を書き込み、古いイメージのバージョンを消します。コンテナイメージのビルドと DB の準備はアプリごとに違うので、ワークフロー側に残します。
+
+```yaml
+- uses: kiyo-e/hatch-server/actions/deploy@<コミット SHA>
+  with:
+    env-id: pr-${{ github.event.pull_request.number }}
+    container-image: ${{ steps.image.outputs.pinned }} # <registry>/<repository>@sha256:...
+    artifact-bucket: ${{ vars.PREVIEW_ARTIFACT_BUCKET }}
+    build-role-arn: ${{ vars.PREVIEW_BUILD_ROLE_ARN }}
+    api-base-url: ${{ vars.HATCH_API_BASE_URL }}
+    ci-secret: ${{ secrets.CI_WEBHOOK_SECRET }}
+    seed-secrets: ${{ env.PREVIEW_SEED_SECRETS }} # JSON オブジェクト。例: {"DATABASE_URL":"..."}
+```
+
+AWS の認証（`aws-actions/configure-aws-credentials` など）を済ませてから呼びます。アクションには CI のシークレットと Config Vars が渡るので、ブランチではなくコミット SHA で固定してください。
+
+| 入力 | 必須 | 内容 |
+| :--- | :--- | :--- |
+| `env-id` | ○ | `hatch` 上の環境 ID。プレビュー URL のサブドメインになる（例 `pr-123`） |
+| `container-image` | ○ | 同じアカウントの ECR にあるアプリのイメージ。digest で指定する |
+| `artifact-bucket` | ○ | ビルド用の成果物を置く S3 バケット |
+| `build-role-arn` | ○ | MicroVM イメージのビルダーが使う IAM ロール |
+| `api-base-url` | ○ | `hatch` の管理 API のベース URL |
+| `ci-secret` | ○ | `hatch` の `CI_WEBHOOK_SECRET` |
+| `image-name` | | MicroVM イメージの名前（既定 `preview-<env-id>`） |
+| `local-image` | | 同じイメージがローカルの Docker にあれば、そのタグか ID |
+| `aws-region` | | 既定は環境変数 `AWS_REGION` |
+| `egress-connector` | | VPC 内のリソースに届くための egress Network Connector の ARN |
+| `minimum-memory-mib` | | MicroVM の最小メモリ（MiB） |
+| `environment` | | イメージに入れる環境変数の JSON オブジェクト。イメージの設定を読める人には見えるので、秘密情報は入れない |
+| `vars` / `secrets` | | var / secret の Config Vars の JSON オブジェクト。デプロイのたびに書き込む |
+| `seed-vars` / `seed-secrets` | | var / secret の Config Vars の JSON オブジェクト。環境にまだないキーだけを書き込むので、管理画面で変えた値は次のデプロイでも残る |
+| `metadata` | | 管理画面に表示する JSON オブジェクト（`title`・`branch`・`commitSha`・`sourceUrl`・`author`） |
+| `wrap-run-hook` | | `false` にすると、`/run` フックのラッパーを付けずにイメージをそのまま起動する（既定 `true`） |
+| `run-hook-timeout-seconds` | | `/run` フックのタイムアウト（既定 `60`） |
+| `keep-versions` | | 残す成功バージョンの数。`0` で削除をしない（既定 `2`） |
+
+出力は `image-arn`、`image-version`、`env-existed`（`hatch` に環境がすでにあったら `true`）です。
+
 ### イメージの持ち方
 
 - **コンテナイメージ（ECR）**: `pr-<番号>-<ブランチ名>` をタグにして push し（タグに使えない文字は `-` に置き換えます）、同じブランチは同じタグを上書きします。タグの外れた古いイメージは、ECR のライフサイクル（[`examples/aws/ecr-lifecycle-policy.json`](examples/aws/ecr-lifecycle-policy.json)）で消えます。プレビュー専用のリポジトリを使ってください。
 - **MicroVM イメージ**: PR ごとに 1 つの名前（`preview-pr-<番号>`）で作り、push のたびに `update-microvm-image` で新しいバージョンを足します。イメージの数は PR の数で済み（1 リージョン 100 個まで）、バージョンは新しい 2 つだけを残して消します（1 イメージ 50 個まで）。直前のバージョンは、`hatch` が終了させたばかりの MicroVM がまだ使っていることがあるため残します。`PREVIEW_REQUIRED_LABEL`（例: `preview`）を設定すると、そのラベルが付いた PR だけプレビューを作成できるため 100 個の上限を回避しやすく、ラベルを外すと `preview-cleanup.yml` が自動で片付けます。`preview-cleanup.yml` は `workflow_dispatch`（`pr_number` 指定）による手動実行にも対応しています。
 - `hatch` には同じ ARN を登録し直します。`hatch` は古い MicroVM を終了し、次のアクセスで最新のバージョンから起動します。
 - MicroVM は `arm64` なので、アプリのイメージは `arm64` でビルドします（例では arm64 のランナーを使います）。ベースのコンテナイメージは、公開イメージか同じアカウントの ECR から取得できるものに限られます。
-- [`build-microvm-image.sh`](examples/github-actions/scripts/build-microvm-image.sh) は、アプリのイメージを digest で指定した `FROM` にメタデータと `/run` フックラッパー（既定 `WRAP_RUN_HOOK=true`。元イメージの `ENTRYPOINT`・`CMD`・`WORKDIR`・`USER` を維持）を `COPY` した Dockerfile を自動生成し、`/ready`・`/run` フックを有効化してビルドします。ビルドロールには、ECR から pull する権限が必要です。
+- [`build-microvm-image.sh`](actions/deploy/build-microvm-image.sh) は、アプリのイメージを digest で指定した `FROM` にメタデータと `/run` フックラッパー（既定 `WRAP_RUN_HOOK=true`。元イメージの `ENTRYPOINT`・`CMD`・`WORKDIR`・`USER` を維持）を `COPY` した Dockerfile を自動生成し、`/ready`・`/run` フックを有効化してビルドします。ビルドロールには、ECR から pull する権限が必要です。
 
 ### DB のセットアップ
 
@@ -370,7 +411,7 @@ PR のクローズや必須ラベルの解除時に片付けます。ただし�
 
 ### 設定
 
-1. 3 つのワークフローをアプリ側リポジトリの `.github/workflows/` に、`examples/github-actions/scripts/*` を `.github/hatch/` にコピーします。
+1. 3 つのワークフローをアプリ側リポジトリの `.github/workflows/` にコピーします。`preview-deploy.yml` はこのリポジトリの [deploy アクション](#deploy-アクション)を呼ぶので、コピーするスクリプトはありません。アクションはコミット SHA で固定してください。
 2. AWS に次のものを用意します（ポリシーの例は [`examples/aws/`](examples/aws/)）。
    - プレビュー専用の ECR リポジトリ（ライフサイクルは `ecr-lifecycle-policy.json`）
    - コード成果物用の S3 バケット（ライフサイクルは `s3-lifecycle-configuration.json`。成果物はイメージのビルドが終われば不要なので、PR を閉じたときに消し損ねても 7 日で消えます）

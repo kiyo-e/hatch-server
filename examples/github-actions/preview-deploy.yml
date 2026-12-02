@@ -13,7 +13,7 @@
 #            PREVIEW_DB_POSTDEPLOY_COMMAND (optional), PREVIEW_DB_RELEASE_COMMAND (optional),
 #            PREVIEW_EGRESS_CONNECTOR (optional), PREVIEW_REQUIRED_LABEL (optional)
 #   secrets: CI_WEBHOOK_SECRET, PREVIEW_DATABASE_URL_BASE (e.g. postgres://user:pass@db.example.internal:5432)
-#   files:   Copy examples/github-actions/scripts/* to .github/hatch/
+#   action:  kiyo-e/hatch-server/actions/deploy builds the MicroVM image and registers it (pin a commit SHA)
 name: Deploy PR Preview
 
 on:
@@ -214,84 +214,44 @@ jobs:
               "$APP_IMAGE" "${cmd_args[@]}"
           )
 
-      - name: Build the MicroVM image
-        id: microvm
+      # Builds the MicroVM image (wrapped with the /run hook, so hatch passes HATCH_ENV_ID, HATCH_PREVIEW_URL
+      # and the Config Vars on every boot), registers it with hatch and prunes old image versions.
+      # Pin a commit SHA instead of main: the action receives the CI secret and the database URL.
+      - name: Deploy to hatch
+        id: hatch
         if: steps.pr.outputs.should_deploy == 'true'
-        env:
-          CONTAINER_IMAGE: ${{ steps.image.outputs.pinned }}
-          LOCAL_IMAGE: ${{ steps.image.outputs.local }}
-          ARTIFACT_BUCKET: ${{ vars.PREVIEW_ARTIFACT_BUCKET }}
-          BUILD_ROLE_ARN: ${{ vars.PREVIEW_BUILD_ROLE_ARN }}
-          EGRESS_CONNECTOR: ${{ vars.PREVIEW_EGRESS_CONNECTOR }}
-        run: |
-          # Keep per-environment config and secrets (such as DATABASE_URL) out of the MicroVM image;
-          # hatch injects HATCH_ENV_ID, HATCH_PREVIEW_URL, and Config Vars on every boot via /run.
-          .github/hatch/build-microvm-image.sh
-
-      - name: Register to hatch
-        if: steps.pr.outputs.should_deploy == 'true'
-        env:
-          CI_WEBHOOK_SECRET: ${{ secrets.CI_WEBHOOK_SECRET }}
-          API_BASE_URL: ${{ vars.HATCH_API_BASE_URL }}
-          IMAGE_ARN: ${{ steps.microvm.outputs.image_arn }}
-          DATABASE_URL_BASE: ${{ secrets.PREVIEW_DATABASE_URL_BASE }}
-          ENV_EXISTS: ${{ steps.db.outputs.env_exists }}
-          HAS_DATABASE_URL: ${{ steps.db.outputs.has_database_url }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_COMMIT: ${{ github.event.pull_request.head.sha }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-        run: |
-          # Seed DATABASE_URL as a secret Config Var on the first deploy for this PR (GET /config 404).
-          # For an environment that already exists, write it again after registering unless a readable
-          # DATABASE_URL overrides it: a secret one cannot be read back, so it is kept equal to the URL
-          # the database setup above used.
-          db_url="${DATABASE_URL_BASE}/${DB_NAME}"
-          payload="$(jq -cn \
-            --arg image "$IMAGE_ARN" \
-            --arg title "$PR_TITLE" \
-            --arg branch "$HEAD_REF" \
-            --arg commitSha "$PR_COMMIT" \
-            --arg sourceUrl "$PR_URL" \
-            --arg author "$PR_AUTHOR" \
-            --arg dbUrl "$db_url" \
-            --arg envExists "$ENV_EXISTS" \
-            '{
-              imageIdentifier: $image,
-              metadata: {
-                title: $title[0:256],
-                branch: $branch[0:256],
-                commitSha: $commitSha[0:64],
-                sourceUrl: $sourceUrl[0:512],
-                author: $author[0:128]
-              }
-            } + (if $envExists != "true" then {secrets: {DATABASE_URL: $dbUrl}} else {} end)')"
-          curl --fail-with-body -sS -X POST "${API_BASE_URL}/api/envs/${ENV_ID}/register" \
-            -H "Content-Type: application/json" \
-            -H "X-CI-Secret: ${CI_WEBHOOK_SECRET}" \
-            -d "$payload"
-
-          if [ "$ENV_EXISTS" = "true" ] && [ "$HAS_DATABASE_URL" != "true" ]; then
-            patch_payload="$(jq -cn --arg dbUrl "$db_url" '{secrets: {DATABASE_URL: $dbUrl}}')"
-            # The response lists the readable Config Vars with their values: keep it out of the log.
-            curl --fail -sS -o /dev/null -X PATCH "${API_BASE_URL}/api/envs/${ENV_ID}/config" \
-              -H "Content-Type: application/json" \
-              -H "X-CI-Secret: ${CI_WEBHOOK_SECRET}" \
-              -d "$patch_payload"
-          fi
-
-      - name: Prune old MicroVM image versions
-        if: ${{ !cancelled() && steps.pr.outputs.should_deploy == 'true' && steps.microvm.outputs.image_arn != '' }}
-        env:
-          IMAGE_ARN: ${{ steps.microvm.outputs.image_arn }}
-        run: .github/hatch/prune-microvm-image-versions.sh
+        uses: kiyo-e/hatch-server/actions/deploy@main
+        with:
+          env-id: ${{ env.ENV_ID }}
+          image-name: ${{ env.IMAGE_NAME }}
+          container-image: ${{ steps.image.outputs.pinned }}
+          local-image: ${{ steps.image.outputs.local }}
+          artifact-bucket: ${{ vars.PREVIEW_ARTIFACT_BUCKET }}
+          build-role-arn: ${{ vars.PREVIEW_BUILD_ROLE_ARN }}
+          egress-connector: ${{ vars.PREVIEW_EGRESS_CONNECTOR }}
+          api-base-url: ${{ vars.HATCH_API_BASE_URL }}
+          ci-secret: ${{ secrets.CI_WEBHOOK_SECRET }}
+          # DATABASE_URL is a secret Config Var, which cannot be read back. Write it on every deploy so it
+          # stays equal to the URL the database setup above used, unless a readable DATABASE_URL overrides it.
+          secrets: >-
+            ${{ steps.db.outputs.has_database_url != 'true'
+                && format('{{"DATABASE_URL":{0}}}', toJSON(format('{0}/{1}', secrets.PREVIEW_DATABASE_URL_BASE, env.DB_NAME)))
+                || '' }}
+          metadata: >-
+            {
+              "title": ${{ toJSON(github.event.pull_request.title) }},
+              "branch": ${{ toJSON(github.event.pull_request.head.ref) }},
+              "commitSha": ${{ toJSON(github.event.pull_request.head.sha) }},
+              "sourceUrl": ${{ toJSON(github.event.pull_request.html_url) }},
+              "author": ${{ toJSON(github.event.pull_request.user.login) }}
+            }
 
       - name: Comment the preview URL
         if: steps.pr.outputs.should_deploy == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           URL: https://${{ env.ENV_ID }}.${{ vars.PREVIEW_BASE_DOMAIN }}/
-          VERSION: ${{ steps.microvm.outputs.image_version }}
+          VERSION: ${{ steps.hatch.outputs.image-version }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           marker='<!-- hatch-preview -->'

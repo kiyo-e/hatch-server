@@ -24,6 +24,7 @@
 #   ENVIRONMENT_JSON    JSON env vars for the image (optional; keep secrets in hatch Config Vars)
 #   EGRESS_CONNECTOR    Egress network connector ARN for VPC database access
 #   HOOKS_JSON          Explicit JSON lifecycle hooks config override for Lambda MicroVMs
+#   MINIMUM_MEMORY_MIB  Minimum memory for the MicroVM in MiB (e.g. 2048)
 #
 # Outputs: writes image_arn and image_version to GITHUB_OUTPUT (or stdout outside GitHub Actions).
 set -euo pipefail
@@ -212,6 +213,7 @@ args=(
 [ -n "${ENVIRONMENT_JSON:-}" ] && args+=(--environment-variables "$ENVIRONMENT_JSON")
 [ -n "${EGRESS_CONNECTOR:-}" ] && args+=(--egress-network-connectors "$EGRESS_CONNECTOR")
 [ -n "${HOOKS_JSON:-}" ] && args+=(--hooks "$HOOKS_JSON")
+[ -n "${MINIMUM_MEMORY_MIB:-}" ] && args+=(--resources "minimumMemoryInMiB=${MINIMUM_MEMORY_MIB}")
 
 if aws lambda-microvms get-microvm-image --image-identifier "$IMAGE_ARN" >/dev/null 2>&1; then
   # update-microvm-image replaces all fields (PUT semantics) and builds a new version.

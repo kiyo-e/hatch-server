@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
-const BUILD_SCRIPT = resolve("examples/github-actions/scripts/build-microvm-image.sh");
+const BUILD_SCRIPT = resolve("actions/deploy/build-microvm-image.sh");
 
 async function setupFakeCli(dir, { dockerConfigJson = null, ecrConfigJson = null } = {}) {
   const binDir = join(dir, "bin");
