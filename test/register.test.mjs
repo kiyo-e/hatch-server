@@ -134,3 +134,20 @@ test("register.sh: writes env_existed to GITHUB_OUTPUT when it is set, and not t
   assert.equal(await readFile(output, "utf8"), "env_existed=false\n");
   assert.doesNotMatch(stdout, /env_existed/);
 });
+
+test("register.sh: a key written on every deploy wins over a seed of the same name, of either kind", async (t) => {
+  const first = await fakeHatch(t);
+  const env = {
+    VARS_JSON: '{"A":"readable"}',
+    SECRETS_JSON: '{"S":"secret"}',
+    SEED_VARS_JSON: '{"S":"seed","B":"2"}',
+    SEED_SECRETS_JSON: '{"A":"seed","T":"3"}',
+  };
+  await run(first.url, env);
+  assert.deepEqual(first.requests[1].body.config, { B: "2", A: "readable" });
+  assert.deepEqual(first.requests[1].body.secrets, { T: "3", S: "secret" });
+
+  const later = await fakeHatch(t, { config: { vars: {}, secrets: [] } });
+  await run(later.url, env);
+  assert.deepEqual(later.requests[2].body, { vars: { B: "2", A: "readable" }, secrets: { T: "3", S: "secret" } });
+});

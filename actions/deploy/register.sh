@@ -8,6 +8,7 @@
 #   SEED_VARS_JSON / SEED_SECRETS_JSON  written only for keys the environment does not have yet
 #                                       (as a readable var or as a secret), so a value changed in
 #                                       the Admin UI survives the next deploy
+# A key in VARS_JSON or SECRETS_JSON wins over a seed of the same name.
 #
 # Required env vars: API_BASE_URL, CI_WEBHOOK_SECRET, ENV_ID, IMAGE_ARN
 # Optional: METADATA_JSON (title, branch, commitSha, sourceUrl, author; cut to the lengths hatch accepts)
@@ -36,6 +37,11 @@ vars="$(object_input VARS_JSON)"
 secrets="$(object_input SECRETS_JSON)"
 seed_vars="$(object_input SEED_VARS_JSON)"
 seed_secrets="$(object_input SEED_SECRETS_JSON)"
+# A key that is written on every deploy wins over a seed of the same name, of either kind:
+# hatch rejects a key given both as a var and as a secret.
+always_keys="$(jq -cn --argjson vars "$vars" --argjson secrets "$secrets" '($vars + $secrets) | keys')"
+seed_vars="$(jq -c --argjson always "$always_keys" 'with_entries(select(.key as $k | $always | index($k) | not))' <<<"$seed_vars")"
+seed_secrets="$(jq -c --argjson always "$always_keys" 'with_entries(select(.key as $k | $always | index($k) | not))' <<<"$seed_secrets")"
 metadata="$(object_input METADATA_JSON | jq -c '
   {title: 256, branch: 256, commitSha: 64, sourceUrl: 512, author: 128} as $limits
   | with_entries(select(.key as $k | $limits | has($k)) | .key as $k | .value |= .[0:$limits[$k]])')"

@@ -13,7 +13,7 @@
 #            PREVIEW_DB_POSTDEPLOY_COMMAND (optional), PREVIEW_DB_RELEASE_COMMAND (optional),
 #            PREVIEW_EGRESS_CONNECTOR (optional), PREVIEW_REQUIRED_LABEL (optional)
 #   secrets: CI_WEBHOOK_SECRET, PREVIEW_DATABASE_URL_BASE (e.g. postgres://user:pass@db.example.internal:5432)
-#   action:  kiyo-e/hatch-server/actions/deploy builds the MicroVM image and registers it (pin a commit SHA)
+#   action:  kiyo-e/hatch-server/actions/deploy builds the MicroVM image and registers it (replace <commit-sha> in the step with a full commit SHA)
 name: Deploy PR Preview
 
 on:
@@ -216,11 +216,12 @@ jobs:
 
       # Builds the MicroVM image (wrapped with the /run hook, so hatch passes HATCH_ENV_ID, HATCH_PREVIEW_URL
       # and the Config Vars on every boot), registers it with hatch and prunes old image versions.
-      # Pin a commit SHA instead of main: the action receives the CI secret and the database URL.
+      # The action receives the CI secret and the database URL: replace <commit-sha> with a full commit SHA
+      # of kiyo-e/hatch-server, not a branch or a tag.
       - name: Deploy to hatch
         id: hatch
         if: steps.pr.outputs.should_deploy == 'true'
-        uses: kiyo-e/hatch-server/actions/deploy@main
+        uses: kiyo-e/hatch-server/actions/deploy@<commit-sha>
         with:
           env-id: ${{ env.ENV_ID }}
           image-name: ${{ env.IMAGE_NAME }}
